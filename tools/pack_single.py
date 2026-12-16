@@ -149,12 +149,15 @@ class PackWriter:
         del es, tab
         # leave mmap/fh open until process exit to avoid BufferError; pages are page-cache reclaimable
 
-    def write_experts(self, n_layers, n_routed, owners_map, verbose=True):
+    def write_experts(self, n_layers, n_routed, owners_map, expert_order="popularity", verbose=True):
         own, label = load_owners_asym(self.weights, n_layers, n_routed)
-        print(f"[pack] experts ownership: {label}", flush=True)
-        pop = np.fromfile(os.path.join(self.weights, owners_map), dtype=np.float32).reshape(n_layers, n_routed)
-        p_norm = (pop / np.maximum(pop.sum(axis=1, keepdims=True), 1e-12)).reshape(-1)
-        order = np.argsort(-p_norm, kind="stable").tolist()
+        print(f"[pack] experts ownership: {label}, order={expert_order}", flush=True)
+        if expert_order == "original":
+            order = list(range(n_layers * n_routed))
+        else:
+            pop = np.fromfile(os.path.join(self.weights, owners_map), dtype=np.float32).reshape(n_layers, n_routed)
+            p_norm = (pop / np.maximum(pop.sum(axis=1, keepdims=True), 1e-12)).reshape(-1)
+            order = np.argsort(-p_norm, kind="stable").tolist()
         # source pread buffers
         BUF_SZ = 20 << 20
         bufs = []
@@ -312,6 +315,8 @@ def main():
     ap.add_argument("--hot-frac", type=float, default=None)
     ap.add_argument("--hot-r0-ratio", type=float, default=None)
     ap.add_argument("--cold-r0-ratio", type=float, default=None)
+    ap.add_argument("--expert-order", choices=("popularity", "original"), default="popularity",
+                    help="order experts inside each rank store: popularity (hot prefix) or original layer/eid order")
     ap.add_argument("--runtime-dir", default="", help="optional ready-to-run dir with symlink + small support files")
     a = ap.parse_args()
     weights = os.path.abspath(a.weights)
@@ -363,7 +368,7 @@ def main():
     # 1) dense / BF16 / MTP
     copy_group(groups["dense"], "dense")
     # 2) both-rank compressed expert stores (rank0 then rank1, popularity order)
-    writer.write_experts(n_layers, n_routed, a.owners_map)
+    writer.write_experts(n_layers, n_routed, a.owners_map, expert_order=a.expert_order)
     # 3) engram weight tables (2 MiB aligned)
     copy_group(groups["engram"], "engram", align_before=True)
     # 4) engram packed scales (2 MiB aligned per layer)
@@ -378,6 +383,7 @@ def main():
         "n_layers": n_layers,
         "n_routed": n_routed,
         "engram_layers": engram_layers,
+        "expert_order": a.expert_order,
     }
     size = writer.finalize(meta)
     if a.runtime_dir:
