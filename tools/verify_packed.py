@@ -62,7 +62,7 @@ def main():
     for n in sample_names:
         lo, hi = man[n]["data_offsets"]
         sp, soff, nb, h = src_meta(n)
-        if hi - lo != nb or int(hi) % 4096 != 0:
+        if hi - lo != nb or int(lo) % 4096 != 0:
             raise SystemExit(f"bad offsets for {n}: {lo}..{hi} vs {nb}")
         chunks = [(0, min(nb, 1 << 20)), (max(0, nb - (1 << 20)), min(nb, 1 << 20))]
         with open(sp, "rb") as sf:
