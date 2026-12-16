@@ -2,7 +2,7 @@
 """One-shot reproducible repack pipeline for DeepSeek-V4.1-Flash.
 
 Redoes every lossless repack artifact from the ORIGINAL safetensors checkpoint, in order:
-  1. Engram lossless 2-bit packed scale caches  -> <out>/repack_v2/engram_scales_l{L}.npz
+  1. Engram lossless 1-bit packed scale caches  -> <out>/repack_v2/engram_scales_l{L}.npz
   2. Expert repack v2 (weights contiguous + E8M0 scale compression) for the requested rank(s)
      -> <out>/repack_v2/rank{R}_experts.bin (+ .idx.json)
   3. Optional compact slim weights (removes duplicate main experts; keeps engram files intact)
@@ -73,8 +73,11 @@ def verify_engram(weights, repack_dir, layers):
         src_f = open(os.path.join(weights, fname), "rb")
         src_f.seek(base + lo + int(rng.integers(0, n)) * 8)
         rows = rng.integers(0, n, size=2000, dtype=np.int64)
+        pos = 0
         if tab.exc_ids.size:
-            rows[:min(16, tab.exc_ids.size)] = tab.exc_ids[:min(16, tab.exc_ids.size)]
+            k = min(16, tab.exc_ids.size); rows[pos:pos + k] = tab.exc_ids[:k]; pos += k
+        if getattr(tab, "raw_ids", None) is not None and tab.raw_ids.size:
+            k = min(16, tab.raw_ids.size); rows[pos:pos + k] = tab.raw_ids[:k]; pos += k
         ref = bytearray()
         for r in rows:
             src_f.seek(base + lo + int(r) * 8)
@@ -84,7 +87,8 @@ def verify_engram(weights, repack_dir, layers):
         got = tab[rows]
         if not np.array_equal(got, ref):
             raise SystemExit(f"[repack_all] engines scale verify FAILED layer {L}")
-        print(f"[repack_all] verify engram scales L{L}: OK ({len(rows)} rows, {tab.exc_ids.size} exceptions)", flush=True)
+        print(f"[repack_all] verify engram scales L{L}: OK ({len(rows)} rows, {tab.bits}-bit, "
+              f"{tab.exc_ids.size} exceptions, {tab.nbytes/1e6:.0f} MB RAM)", flush=True)
         del tab
 
 

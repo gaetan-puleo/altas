@@ -6,10 +6,10 @@ Input is the original safetensors checkpoint directory (READ-ONLY). Output is a 
 
 Layout (absolute offsets recorded in an 8 MiB JSON header at file start, 4 KiB aligned data):
   - all non-main-expert tensors copied byte-for-byte in source order (dense, BF16, MTP, engram weights)
-  - packed 2-bit lossless Engram E8M0 scale tables (layer 1 & 14) + tiny exception arrays
+  - packed 1-bit lossless Engram E8M0 scale tables (layer 1 & 14) + exception rows
   - repacked MXFP4 routed experts for BOTH ranks (rank0 + rank1) with contiguous weights-first
     records and lossless compressed E8M0 scales. Any node can read any expert (handles spill).
-The raw engram scale tensors are omitted (replaced by the packed 2-bit in-RAM representation).
+The raw engram scale tensors are omitted (replaced by the packed 1-bit in-RAM representation).
 
 Usage:
   python tools/pack_single.py --weights /path/to/original-checkpoint \
@@ -134,18 +134,42 @@ class PackWriter:
         self.out.write(memoryview(tab.packed))
         exc_ids_off = self._align(4096)
         self.out.write(memoryview(tab.exc_ids))
-        exc_vals_off = self._align(4096)
-        self.out.write(memoryview(tab.exc_vals))
-        self.engram_scales[str(L)] = {
-            "n_rows": n_rows,
-            "table": [int(x) for x in tab.table],
-            "packed_off": packed_off,
-            "exc_ids_off": exc_ids_off,
-            "exc_vals_off": exc_vals_off,
-            "exc_count": int(tab.exc_ids.size),
-        }
-        print(f"[pack] engram scales L{L}: packed {tab.packed.nbytes/1e6:.0f} MB, "
-              f"{tab.exc_ids.size} exc, built in {time.time()-t0:.1f}s", flush=True)
+        if tab.bits == 2:
+            exc_vals_off = self._align(4096)
+            self.out.write(memoryview(tab.exc_vals))
+            self.engram_scales[str(L)] = {
+                "format": "2bit_exc",
+                "bits": 2,
+                "n_rows": n_rows,
+                "table": [int(x) for x in tab.table],
+                "packed_off": packed_off,
+                "exc_ids_off": exc_ids_off,
+                "exc_vals_off": exc_vals_off,
+                "exc_count": int(tab.exc_ids.size),
+            }
+        else:
+            exc_codes_off = self._align(4096)
+            self.out.write(memoryview(tab.exc_codes))
+            raw_ids_off = self._align(4096)
+            self.out.write(memoryview(tab.raw_ids))
+            raw_vals_off = self._align(4096)
+            self.out.write(memoryview(tab.raw_vals))
+            self.engram_scales[str(L)] = {
+                "format": "1bit_exc",
+                "bits": 1,
+                "n_rows": n_rows,
+                "table": [int(x) for x in tab.table],
+                "packed_off": packed_off,
+                "exc_ids_off": exc_ids_off,
+                "exc_codes_off": exc_codes_off,
+                "exc_count": int(tab.exc_ids.size),
+                "raw_count": int(tab.raw_ids.size),
+                "raw_ids_off": raw_ids_off,
+                "raw_vals_off": raw_vals_off,
+            }
+        print(f"[pack] engram scales L{L}: {tab.bits}-bit packed {tab.packed.nbytes/1e6:.0f} MB "
+              f"+ {tab.exc_ids.size} exc rows ({tab.nbytes/1e6:.0f} MB RAM total), "
+              f"built in {time.time()-t0:.1f}s", flush=True)
         del es, tab
         # leave mmap/fh open until process exit to avoid BufferError; pages are page-cache reclaimable
 
@@ -340,7 +364,7 @@ def main():
     #   1) dense/BF16/MTP tensors (small, read at boot)
     #   2) expert stores rank 0 then rank 1, each sorted by popularity (hot prefix sequential)
     #   3) engram weight tables (contiguous 256-byte rows)
-    #   4) engram packed 2-bit scales
+    #   4) engram packed 1-bit scales
     groups = {"dense": [], "engram": []}
     for name in wmap:
         if MAIN_EXP_RE.match(name) or ENGRAM_SCALE_RE.match(name):

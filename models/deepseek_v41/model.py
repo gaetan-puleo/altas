@@ -318,18 +318,28 @@ class DeepSeekV41:
         return tab
 
     def _engram_scale_table(self, L, name):
-        """Lossless 2-bit in-RAM packed Engram E8M0 scales (cache npz in repack_v2/, built on the fly if absent)."""
+        """Lossless 1-bit in-RAM packed Engram E8M0 scales (cache npz in repack_v2/, built on the fly if absent)."""
         if self._packed is not None:
             meta = self._packed["engram_scales"][str(L)]
             n_rows = int(meta["n_rows"])
             exc_count = int(meta["exc_count"])
             t0 = time.monotonic()
-            packed = self._packed_read(int(meta["packed_off"]), n_rows * 2).reshape(n_rows, 2)
-            exc_ids = self._packed_read(int(meta["exc_ids_off"]), exc_count * 4).view(np.uint32)
-            exc_vals = self._packed_read(int(meta["exc_vals_off"]), exc_count * 8).reshape(exc_count, 8)
-            tab = EngramScaleTable.from_arrays(np.array(meta["table"], np.uint8), packed, exc_ids, exc_vals)
-            print(f"[rank {self.rank}] engram packed scales L{L}: loaded {tab.packed.nbytes/1e6:.0f} MB RAM "
-                  f"from container ({exc_count} exc) in {(time.monotonic()-t0)*1e3:.0f} ms",
+            if int(meta.get("bits", 1 if str(meta.get("format", "")).startswith("1bit") else 2)) == 1:
+                packed = self._packed_read(int(meta["packed_off"]), n_rows).reshape(n_rows, 1)
+                exc_ids = self._packed_read(int(meta["exc_ids_off"]), exc_count * 4).view(np.uint32)
+                exc_codes = self._packed_read(int(meta["exc_codes_off"]), exc_count * 2).reshape(exc_count, 2)
+                raw_count = int(meta.get("raw_count", 0))
+                raw_ids = self._packed_read(int(meta["raw_ids_off"]), raw_count * 4).view(np.uint32)
+                raw_vals = self._packed_read(int(meta["raw_vals_off"]), raw_count * 8).reshape(raw_count, 8)
+                tab = EngramScaleTable.from_arrays(np.array(meta["table"], np.uint8), packed, exc_ids,
+                                                   exc_codes, raw_ids, raw_vals)
+            else:
+                packed = self._packed_read(int(meta["packed_off"]), n_rows * 2).reshape(n_rows, 2)
+                exc_ids = self._packed_read(int(meta["exc_ids_off"]), exc_count * 4).view(np.uint32)
+                exc_vals = self._packed_read(int(meta["exc_vals_off"]), exc_count * 8).reshape(exc_count, 8)
+                tab = EngramScaleTable.from_arrays(np.array(meta["table"], np.uint8), packed, exc_ids, exc_vals)
+            print(f"[rank {self.rank}] engram packed scales L{L}: loaded {tab.nbytes/1e6:.0f} MB RAM "
+                  f"({tab.bits}-bit, {exc_count} exc) from container in {(time.monotonic()-t0)*1e3:.0f} ms",
                   file=sys.stderr, flush=True)
             return tab
         fname = self.index[name]
@@ -340,8 +350,8 @@ class DeepSeekV41:
             try:
                 t0 = time.monotonic()
                 tab = EngramScaleTable.load_npz(cache_p, n_rows)
-                print(f"[rank {self.rank}] engram packed scales L{L}: loaded {tab.packed.nbytes/1e6:.0f} MB RAM "
-                      f"({tab.exc_ids.size} exc) in {(time.monotonic()-t0)*1e3:.0f} ms",
+                print(f"[rank {self.rank}] engram packed scales L{L}: loaded {tab.nbytes/1e6:.0f} MB RAM "
+                      f"({tab.bits}-bit, {tab.exc_ids.size} exc) in {(time.monotonic()-t0)*1e3:.0f} ms",
                       file=sys.stderr, flush=True)
                 return tab
             except Exception as e:
@@ -349,8 +359,8 @@ class DeepSeekV41:
         es, ssh, _ = self.tensor(name)
         t0 = time.monotonic()
         tab = EngramScaleTable(es.reshape(ssh), verbose=True)
-        print(f"[rank {self.rank}] engram packed scales L{L}: built {tab.packed.nbytes/1e6:.0f} MB RAM "
-              f"({tab.exc_ids.size} exc) in {time.monotonic()-t0:.1f}s",
+        print(f"[rank {self.rank}] engram packed scales L{L}: built {tab.nbytes/1e6:.0f} MB RAM "
+              f"({tab.bits}-bit, {tab.exc_ids.size} exc) in {time.monotonic()-t0:.1f}s",
               file=sys.stderr, flush=True)
         try:
             os.makedirs(os.path.dirname(cache_p), exist_ok=True)

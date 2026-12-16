@@ -88,17 +88,31 @@ def main():
         meta = hdr["engram_scales"][str(L)]
         n_rows = int(meta["n_rows"])
         ec = int(meta["exc_count"])
+        bits = int(meta.get("bits", 2))
         def rd(off, n):
-            cf.seek(off); return cf.read(n)
-        packed = np.frombuffer(rd(meta["packed_off"], n_rows * 2), dtype=np.uint8).reshape(n_rows, 2).copy()
+            cf.seek(off); return cf.read(n) if n else b""
         exc_ids = np.frombuffer(rd(meta["exc_ids_off"], ec * 4), dtype="<u4").copy()
-        exc_vals = np.frombuffer(rd(meta["exc_vals_off"], ec * 8), dtype=np.uint8).reshape(ec, 8).copy()
-        tab = EngramScaleTable.from_arrays(np.array(meta["table"], np.uint8), packed, exc_ids, exc_vals)
+        if bits == 1:
+            packed = np.frombuffer(rd(meta["packed_off"], n_rows), dtype=np.uint8).reshape(n_rows, 1).copy()
+            exc_codes = np.frombuffer(rd(meta["exc_codes_off"], ec * 2), dtype=np.uint8).reshape(ec, 2).copy()
+            rc = int(meta.get("raw_count", 0))
+            raw_ids = np.frombuffer(rd(meta["raw_ids_off"], rc * 4), dtype="<u4").copy()
+            raw_vals = np.frombuffer(rd(meta["raw_vals_off"], rc * 8), dtype=np.uint8).reshape(rc, 8).copy()
+            tab = EngramScaleTable.from_arrays(np.array(meta["table"], np.uint8), packed, exc_ids,
+                                               exc_codes, raw_ids, raw_vals)
+        else:
+            packed = np.frombuffer(rd(meta["packed_off"], n_rows * 2), dtype=np.uint8).reshape(n_rows, 2).copy()
+            exc_vals = np.frombuffer(rd(meta["exc_vals_off"], ec * 8), dtype=np.uint8).reshape(ec, 8).copy()
+            raw_ids = np.empty(0, dtype=np.uint32)
+            tab = EngramScaleTable.from_arrays(np.array(meta["table"], np.uint8), packed, exc_ids, exc_vals)
         name = f"layers.{L}.engram.embed.scale"
         sp, soff, nb, h = src_meta(name)
         rows = rng.integers(0, n_rows, size=2000, dtype=np.int64)
+        pos = 0
         if ec:
-            rows[:min(32, ec)] = exc_ids[:min(32, ec)]
+            k = min(32, ec); rows[pos:pos + k] = exc_ids[:k]; pos += k
+        if raw_ids.size:
+            k = min(32, raw_ids.size); rows[pos:pos + k] = raw_ids[:k]; pos += k
         ref = bytearray()
         with open(sp, "rb") as sf:
             for r in rows:
@@ -107,7 +121,8 @@ def main():
         ref = np.frombuffer(bytes(ref), dtype=np.uint8).reshape(len(rows), 8)
         if not np.array_equal(tab[rows], ref):
             raise SystemExit(f"engram scale mismatch L{L}")
-        print(f"[verify] engram scales L{L}: OK ({len(rows)} rows, {ec} exceptions)", flush=True)
+        print(f"[verify] engram scales L{L}: OK ({len(rows)} rows, {bits}-bit, {ec} exceptions, "
+              f"{int(raw_ids.size)} raw, {tab.nbytes/1e6:.0f} MB RAM)", flush=True)
 
     # 3. experts (both ranks)
     exp = hdr["experts"]

@@ -1,11 +1,17 @@
-"""In-RAM lossless 2-bit packed E8M0 scale table for Engram embedding rows.
+"""In-RAM lossless packed E8M0 scale table for Engram embedding rows.
 
 Engram scales are separate (384M rows x 8 bytes = 3 GB/layer) from the 98 GB weight table;
 every decode token gathers 24 scales per layer from a random 3 GB mmap, triggering a second
 random page fault per row (~30 ms/token on NVMe). In practice each layer has <=6 distinct
-E8M0 exponent values (117..122) and the top-4 account for >99.998% of bytes, so packing each
-row into 2 bytes (8 x 2-bit codes) + a tiny exception table is lossless and fits in ~768 MB
-per layer of RAM, turning scale lookups into ~microseconds with zero page faults.
+E8M0 exponent values (117..122); the top-2 cover ~97-92% of rows (all 8 bytes in {top0, top1}),
+so packing each compact row into 1 byte (8 x 1-bit codes) + an exception table is lossless:
+  - packed     (N, 1) uint8 : 8 x 1-bit codes for top-2 symbols (1 byte/row)
+  - exc_ids    (M,) uint32  : sorted row ids needing top-4 symbols (codes 2/3)
+  - exc_codes  (M, 2) uint8 : 2-bit packed codes for those rows (uses table[0..3])
+  - raw_ids    (R,) uint32  : rare rows with values outside top-4 (raw fallback)
+  - raw_vals   (R, 8) uint8 : exact original bytes for those raw rows
+Total ~1.0 GB for the 2 layers (vs 1.54 GB at 2-bit), with microsecond lookups and zero
+page faults. Legacy 2-bit tables (packed shape (N,2)) remain supported by the loader.
 """
 import ctypes
 import os
@@ -22,28 +28,36 @@ except Exception:
     _MLOCK = None
 
 
-def _mlock_array(arr, what="engram"):
-    """Pin a RAM array with mlock so the kernel does not swap out hot runtime tables.
+def _mlock_arrays(arrays, what="engram"):
+    """Pin RAM arrays with mlock so the kernel does not swap out hot runtime tables.
     Opt-out with ATHENA_MLOCK_ENGRAM=0; harmless fallback if mlock fails or RLIMIT forbids it."""
-    if _MLOCK is None or arr is None or arr.size == 0:
+    if _MLOCK is None or os.environ.get("ATHENA_MLOCK_ENGRAM", "1") == "0":
         return False
-    if os.environ.get("ATHENA_MLOCK_ENGRAM", "1") == "0":
-        return False
-    try:
-        addr = int(arr.ctypes.data)
-        size = int(arr.nbytes)
-        if _MLOCK(ctypes.c_void_p(addr), ctypes.c_size_t(size)) == 0:
-            print(f"[engram-scale] mlock {what} {size / 1e6:.0f} MB OK", flush=True)
-            return True
-        err = ctypes.get_errno()
-        reason = os.strerror(err) if _LIBC is not None else f"errno {err}"
-        print(f"[engram-scale] mlock {what} {size / 1e6:.0f} MB failed: {reason} (continuing unlocked)", flush=True)
-    except Exception as exc:
-        print(f"[engram-scale] mlock {what} failed: {exc} (continuing unlocked)", flush=True)
-    return False
+    total = 0
+    ok = True
+    for arr in arrays:
+        if arr is None or arr.size == 0:
+            continue
+        try:
+            if _MLOCK(ctypes.c_void_p(int(arr.ctypes.data)), ctypes.c_size_t(int(arr.nbytes))) == 0:
+                total += int(arr.nbytes)
+            else:
+                err = ctypes.get_errno()
+                reason = os.strerror(err) if _LIBC is not None else f"errno {err}"
+                print(f"[engram-scale] mlock {what} {arr.nbytes / 1e6:.0f} MB failed: {reason} (continuing unlocked)", flush=True)
+                ok = False
+        except Exception as exc:
+            print(f"[engram-scale] mlock {what} failed: {exc} (continuing unlocked)", flush=True)
+            ok = False
+    if total:
+        print(f"[engram-scale] mlock {what} {total / 1e6:.0f} MB {'OK' if ok else 'PARTIAL'}", flush=True)
+    return ok
+
 
 # packed byte -> four 2-bit codes (little-endian code order)
 _CODES2 = ((np.arange(256, dtype=np.uint16)[:, None] >> (2 * np.arange(4, dtype=np.uint16)[None, :])) & 3).astype(np.uint8)
+# packed byte -> eight 1-bit codes (bit j = symbol 0/1 for row byte j)
+_BITS1 = ((np.arange(256, dtype=np.uint16)[:, None] >> np.arange(8, dtype=np.uint16)[None, :]) & 1).astype(np.uint8)
 _SAMPLE_ROWS = 4096
 _SAMPLE_CHUNKS = 128
 
@@ -71,76 +85,175 @@ class EngramScaleTable:
         remap = np.full(256, -1, dtype=np.int16)
         remap[table[:len(top)]] = np.arange(len(top), dtype=np.int16)
         self.table = table
-        self.lut = table[_CODES2]  # (256, 4) -> decoded scale values
-        packed = np.empty((n, 2), dtype=np.uint8)
+        self.bits = 1
+        self.lut = table[_CODES2]       # 2-bit decode (exception rows + legacy/2-bit)
+        self.lut1 = table[_BITS1]       # 1-bit decode -> (256, 8)
+
+        packed = np.empty((n, 1), dtype=np.uint8)
         exc_ids = []
-        exc_vals = []
+        exc_codes = []
+        raw_ids = []
+        raw_vals = []
         for start in range(0, n, chunk_rows):
             end = min(n, start + chunk_rows)
             s = np.asarray(es[start:end])
-            codes = remap[s]  # (m, 8) int16
-            bad = codes < 0
-            if bad.any():
-                rb = np.flatnonzero(bad.any(axis=1))
-                exc_ids.append((start + rb).astype(np.uint32))
-                exc_vals.append(s[rb].copy())
-                codes = codes.copy()
-                codes[bad] = 0
-            c = codes.astype(np.uint8)
-            out = packed[start:end]
-            out[:, 0] = c[:, 0] | (c[:, 1] << 2) | (c[:, 2] << 4) | (c[:, 3] << 6)
-            out[:, 1] = c[:, 4] | (c[:, 5] << 2) | (c[:, 6] << 4) | (c[:, 7] << 6)
+            codes = remap[s]  # (m, 8) int16, -1 = outside top-4
+            bad4 = codes < 0
+            row_raw = bad4.any(axis=1)
+            row_exc = row_raw | (codes >= 2).any(axis=1)
+            # 1-bit base: table[0] -> 0, table[1] -> 1 (exception rows are overridden)
+            bits = (codes[:, 0] == 1).astype(np.uint8)
+            for j in range(1, 8):
+                bits |= (codes[:, j] == 1).astype(np.uint8) << j
+            packed[start:end, 0] = bits
+            if row_exc.any():
+                ridx = np.flatnonzero(row_exc)
+                exc_ids.append((start + ridx).astype(np.uint32))
+                c = codes[ridx].copy()
+                if bad4.any():
+                    c[c < 0] = 0  # placeholder; exact bytes come from raw_ids/raw_vals
+                cu = c.astype(np.uint8)
+                ec = np.empty((len(ridx), 2), dtype=np.uint8)
+                ec[:, 0] = cu[:, 0] | (cu[:, 1] << 2) | (cu[:, 2] << 4) | (cu[:, 3] << 6)
+                ec[:, 1] = cu[:, 4] | (cu[:, 5] << 2) | (cu[:, 6] << 4) | (cu[:, 7] << 6)
+                exc_codes.append(ec)
+                if row_raw.any():
+                    raw_ids.append((start + np.flatnonzero(row_raw)).astype(np.uint32))
+                    raw_vals.append(s[row_raw].copy())
         self.packed = packed
         self.exc_ids = np.concatenate(exc_ids) if exc_ids else np.empty(0, dtype=np.uint32)
-        self.exc_vals = np.concatenate(exc_vals, axis=0) if exc_vals else np.empty((0, 8), dtype=np.uint8)
-        _mlock_array(self.packed, "scales")
+        if exc_codes:
+            self.exc_codes = np.concatenate(exc_codes, axis=0).reshape(-1, 2)
+        else:
+            self.exc_codes = np.empty((0, 2), dtype=np.uint8)
+        self.raw_ids = np.concatenate(raw_ids) if raw_ids else np.empty(0, dtype=np.uint32)
+        self.raw_vals = np.concatenate(raw_vals, axis=0) if raw_vals else np.empty((0, 8), dtype=np.uint8)
+        self.exc_vals = None
+        self._lock_ram()
         if verbose:
-            print(f"[engram-scale] {n} rows -> {packed.nbytes/1e6:.0f} MB packed, "
-                  f"{self.exc_ids.size} exception rows ({self.exc_ids.size/n*100:.4f}%), table={table.tolist()}",
+            print(f"[engram-scale] {n} rows -> 1-bit {packed.nbytes/1e6:.0f} MB + "
+                  f"{self.exc_ids.size} exc rows ({self.exc_ids.size/n*100:.3f}%, "
+                  f"{self.exc_codes.nbytes/1e6:.0f} MB codes; {self.raw_ids.size} raw) = "
+                  f"{self.nbytes/1e6:.0f} MB RAM total, table={table.tolist()}",
                   flush=True)
 
+    def _lock_ram(self):
+        if self.bits == 2:
+            arrays = (self.packed, self.exc_ids, self.exc_vals)
+        else:
+            arrays = (self.packed, self.exc_ids, self.exc_codes, self.raw_ids, self.raw_vals)
+        _mlock_arrays(arrays, "scales")
+
+    @property
+    def nbytes(self):
+        if self.bits == 2:
+            return int(self.packed.nbytes + self.exc_ids.nbytes + self.exc_vals.nbytes)
+        return int(self.packed.nbytes + self.exc_ids.nbytes + self.exc_codes.nbytes +
+                   self.raw_ids.nbytes + self.raw_vals.nbytes)
+
     @classmethod
-    def from_arrays(cls, table, packed, exc_ids, exc_vals):
+    def from_arrays(cls, table, packed, exc_ids, exc_codes_or_vals, raw_ids=None, raw_vals=None):
         obj = cls.__new__(cls)
         obj.table = np.ascontiguousarray(table, dtype=np.uint8)
         obj.lut = obj.table[_CODES2]
+        obj.lut1 = obj.table[_BITS1]
         obj.packed = np.ascontiguousarray(packed, dtype=np.uint8)
         obj.exc_ids = np.ascontiguousarray(exc_ids, dtype=np.uint32)
-        obj.exc_vals = np.ascontiguousarray(exc_vals, dtype=np.uint8).reshape(-1, 8)
-        _mlock_array(obj.packed, "scales")
+        if obj.packed.ndim != 2:
+            raise ValueError(f"bad packed shape {obj.packed.shape}")
+        if obj.packed.shape[1] == 2:
+            obj.bits = 2
+            obj.exc_vals = np.ascontiguousarray(exc_codes_or_vals, dtype=np.uint8).reshape(-1, 8)
+            obj.exc_codes = None
+            obj.raw_ids = None
+            obj.raw_vals = None
+            if obj.exc_vals.shape[0] != obj.exc_ids.size:
+                raise ValueError("exc_ids / exc_vals count mismatch")
+        elif obj.packed.shape[1] == 1:
+            obj.bits = 1
+            obj.exc_vals = None
+            obj.exc_codes = np.ascontiguousarray(exc_codes_or_vals, dtype=np.uint8).reshape(-1, 2)
+            if obj.exc_codes.shape[0] != obj.exc_ids.size:
+                raise ValueError("exc_ids / exc_codes count mismatch")
+            obj.raw_ids = np.ascontiguousarray(
+                raw_ids if raw_ids is not None else np.empty(0, dtype=np.uint32), dtype=np.uint32)
+            obj.raw_vals = np.ascontiguousarray(
+                raw_vals if raw_vals is not None else np.empty((0, 8), dtype=np.uint8),
+                dtype=np.uint8).reshape(-1, 8)
+            if obj.raw_vals.shape[0] != obj.raw_ids.size:
+                raise ValueError("raw_ids / raw_vals count mismatch")
+        else:
+            raise ValueError(f"bad packed shape {obj.packed.shape}")
+        obj._lock_ram()
         return obj
 
     def save_npz(self, path):
         tmp = path + ".tmp"
         with open(tmp, "wb") as fh:
-            np.savez(fh, table=self.table, packed=self.packed,
-                     exc_ids=self.exc_ids, exc_vals=self.exc_vals)
+            if self.bits == 2:
+                np.savez(fh, table=self.table, packed=self.packed,
+                         exc_ids=self.exc_ids, exc_vals=self.exc_vals)
+            else:
+                np.savez(fh, table=self.table, packed=self.packed,
+                         exc_ids=self.exc_ids, exc_codes=self.exc_codes,
+                         raw_ids=self.raw_ids, raw_vals=self.raw_vals)
         os.replace(tmp, path)
 
     @classmethod
     def load_npz(cls, path, n_rows):
         with np.load(path, allow_pickle=False) as z:
             packed = np.array(z["packed"], dtype=np.uint8, copy=True)
-            if packed.shape != (n_rows, 2):
-                raise ValueError(f"packed shape {packed.shape} != {(n_rows, 2)}")
-            return cls.from_arrays(np.array(z["table"]), packed,
-                                   np.array(z["exc_ids"]), np.array(z["exc_vals"]))
+            if packed.shape == (n_rows, 2):
+                if "exc_vals" not in z.files:
+                    raise ValueError("legacy 2-bit npz missing exc_vals")
+                tab = cls.from_arrays(np.array(z["table"]), packed,
+                                      np.array(z["exc_ids"]), np.array(z["exc_vals"]))
+            elif packed.shape == (n_rows, 1):
+                raw_ids = np.array(z["raw_ids"]) if "raw_ids" in z.files else None
+                raw_vals = np.array(z["raw_vals"]) if "raw_vals" in z.files else None
+                tab = cls.from_arrays(np.array(z["table"]), packed,
+                                      np.array(z["exc_ids"]), np.array(z["exc_codes"]),
+                                      raw_ids, raw_vals)
+            else:
+                raise ValueError(f"packed shape {packed.shape} != {(n_rows, 1)} or {(n_rows, 2)}")
+            return tab
 
     def __getitem__(self, hids):
         ids = np.asarray(hids)
         flat = ids.reshape(-1)
         if flat.dtype != np.int64:
             flat = flat.astype(np.int64, copy=False)
-        b = self.packed[flat]  # (K, 2)
         out = np.empty((flat.size, 8), dtype=np.uint8)
-        out[:, :4] = self.lut[b[:, 0]]
-        out[:, 4:] = self.lut[b[:, 1]]
+        if self.bits == 2:
+            b = self.packed[flat]  # (K, 2)
+            out[:, :4] = self.lut[b[:, 0]]
+            out[:, 4:] = self.lut[b[:, 1]]
+            if self.exc_ids.size:
+                q = flat.astype(self.exc_ids.dtype, copy=False)
+                idx = np.searchsorted(self.exc_ids, q)
+                idx_c = np.minimum(idx, self.exc_ids.size - 1)
+                valid = self.exc_ids[idx_c] == q
+                if np.any(valid):
+                    out[valid] = self.exc_vals[idx_c[valid]]
+            return out.reshape(ids.shape + (8,))
+        b = self.packed[flat]  # (K, 1)
+        out[:] = self.lut1[b[:, 0]]
         if self.exc_ids.size:
-            idx = np.searchsorted(self.exc_ids, flat)
+            q = flat.astype(self.exc_ids.dtype, copy=False)
+            idx = np.searchsorted(self.exc_ids, q)
             idx_c = np.minimum(idx, self.exc_ids.size - 1)
-            valid = self.exc_ids[idx_c] == flat
+            valid = self.exc_ids[idx_c] == q
             if np.any(valid):
-                out[valid] = self.exc_vals[idx_c[valid]]
+                ec = self.exc_codes[idx_c[valid]]
+                out[valid, :4] = self.lut[ec[:, 0]]
+                out[valid, 4:] = self.lut[ec[:, 1]]
+        if self.raw_ids.size:
+            q = flat.astype(self.raw_ids.dtype, copy=False)
+            ridx = np.searchsorted(self.raw_ids, q)
+            ridx_c = np.minimum(ridx, self.raw_ids.size - 1)
+            rvalid = self.raw_ids[ridx_c] == q
+            if np.any(rvalid):
+                out[rvalid] = self.raw_vals[ridx_c[rvalid]]
         return out.reshape(ids.shape + (8,))
 
 

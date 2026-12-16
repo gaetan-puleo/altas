@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Precompute lossless 2-bit packed Engram E8M0 scale caches for fast startup.
+"""Precompute lossless 1-bit packed Engram E8M0 scale caches for fast startup.
 
 Writes <weights>/repack_v2/engram_scales_l{L}.npz for every Engram layer:
-  packed (N,2) uint8 with 8x2-bit codes per row, table[4], tiny exception rows.
-model.py loads these directly into RAM (~768 MB/layer) and falls back to building on the fly.
+  packed (N,1) uint8 with 8x1-bit codes per row, table[4], sparse exception rows
+  (top-4 2-bit codes for exception rows + raw fallback for values outside table).
+model.py loads these directly into RAM (~0.5 GB/layer) and falls back to building on the fly.
+Legacy 2-bit (N,2) npz files still load for backward compatibility.
 """
 import argparse, json, mmap, os, struct, sys, time
 import numpy as np
@@ -41,7 +43,8 @@ def main():
         out_p = os.path.join(out_dir, f"engram_scales_l{L}.npz")
         tab.save_npz(out_p)
         print(f"[engram-scales] L{L}: built in {time.time()-t0:.1f}s -> {out_p} "
-              f"({os.path.getsize(out_p)/1e6:.0f} MB, {tab.exc_ids.size} exception rows)", flush=True)
+              f"({os.path.getsize(out_p)/1e6:.0f} MB, {tab.bits}-bit, {tab.nbytes/1e6:.0f} MB RAM, "
+              f"{tab.exc_ids.size} exception rows, {tab.raw_ids.size} raw)", flush=True)
         del tab, es
         mm.close()
         fh.close()
