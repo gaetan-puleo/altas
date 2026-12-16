@@ -211,7 +211,23 @@ class DeepSeekV41:
             "engram_compressed_vocab_size": t["engram_compressed_vocab_size"],
             "engram_pad_id": t["engram_pad_token_id"],
         }
-        self.index = json.load(open(os.path.join(weights_dir, "model.safetensors.index.json")))["weight_map"]
+        # Single-file packed container (model.athena) auto-detected; otherwise legacy safetensors.
+        self._packed = None
+        self._packed_path = None
+        self._packed_mm = None
+        self._packed_fh = None
+        self._packed_raw_fd = None
+        packed_p = os.path.join(weights_dir, "model.athena")
+        if os.environ.get("ATHENA_PACKED", "1") != "0" and os.path.isfile(packed_p):
+            self._packed_path = packed_p
+            with open(packed_p, "rb") as fh:
+                hl = struct.unpack("<Q", fh.read(8))[0]
+                self._packed = json.loads(fh.read(hl))
+            if self._packed.get("format") != "athena-pack" or int(self._packed.get("version", 0)) != 1:
+                raise RuntimeError(f"unsupported packed container {packed_p}")
+            self.index = {name: "model.athena" for name in self._packed["tensors"]}
+        else:
+            self.index = json.load(open(os.path.join(weights_dir, "model.safetensors.index.json")))["weight_map"]
         self.shards = {}
         self.raw_fds = {}     # fname -> (fd, data_base)
         self.od_fds = {}      # fname -> (odirect_fd, data_base)
@@ -238,7 +254,34 @@ class DeepSeekV41:
                 self.headers[fname] = json.loads(fh.read(n))
         return self.headers[fname]
 
+    def _packed_read(self, off, n):
+        """Read n bytes from packed container at absolute offset into an anonymous RAM uint8 array."""
+        if self._packed_raw_fd is None:
+            self._packed_raw_fd = os.open(self._packed_path, os.O_RDONLY | os.O_CLOEXEC)
+        arr = np.empty(n, dtype=np.uint8)
+        mv = memoryview(arr)
+        fd = self._packed_raw_fd
+        got = 0
+        while got < n:
+            chunk = min(64 << 20, n - got)
+            try:
+                r = os.preadv(fd, [mv[got:got + chunk]], off + got)
+            except InterruptedError:
+                continue
+            if r == 0:
+                raise OSError(errno.EIO, f"packed container EOF at {off + got}")
+            got += r
+        return arr
+
     def tensor(self, name):
+        if self._packed is not None:
+            if self._packed_mm is None:
+                self._packed_fh = open(self._packed_path, "rb")
+                self._packed_mm = mmap.mmap(self._packed_fh.fileno(), 0, prot=mmap.PROT_READ)
+            h = self._packed["tensors"][name]
+            lo, hi = h["data_offsets"]
+            return (np.frombuffer(self._packed_mm, dtype=np.uint8, count=hi - lo, offset=lo),
+                    tuple(h["shape"]), h["dtype"])
         fname = self.index[name]
         h = self.header(fname)[name]
         if fname not in self.shards:
@@ -257,20 +300,38 @@ class DeepSeekV41:
 
     def _engram_weight_table(self, name):
         """Read-optimized Engram FP8 weight table via parallel scatter-gather pread (no 98 GB mmap)."""
-        fname = self.index[name]
-        h = self.header(fname)[name]
-        lo, hi = h["data_offsets"]
-        path = os.path.join(self.path, fname)
-        with open(path, "rb") as fp:
-            hl = struct.unpack("<Q", fp.read(8))[0]
         workers = int(os.environ.get("ATHENA_ENGRAM_WORKERS", "24"))
-        tab = EngramWeightTable(path, 8 + hl + lo, h["shape"], workers=workers)
+        if self._packed is not None:
+            h = self._packed["tensors"][name]
+            lo, hi = h["data_offsets"]
+            tab = EngramWeightTable(self._packed_path, lo, h["shape"], workers=workers)
+        else:
+            fname = self.index[name]
+            h = self.header(fname)[name]
+            lo, hi = h["data_offsets"]
+            path = os.path.join(self.path, fname)
+            with open(path, "rb") as fp:
+                hl = struct.unpack("<Q", fp.read(8))[0]
+            tab = EngramWeightTable(path, 8 + hl + lo, h["shape"], workers=workers)
         print(f"[rank {self.rank}] engram weight table {name}: {tab.n_rows} rows x {tab.row_bytes} B, "
               f"parallel pread workers={workers}", file=sys.stderr, flush=True)
         return tab
 
     def _engram_scale_table(self, L, name):
         """Lossless 2-bit in-RAM packed Engram E8M0 scales (cache npz in repack_v2/, built on the fly if absent)."""
+        if self._packed is not None:
+            meta = self._packed["engram_scales"][str(L)]
+            n_rows = int(meta["n_rows"])
+            exc_count = int(meta["exc_count"])
+            t0 = time.monotonic()
+            packed = self._packed_read(int(meta["packed_off"]), n_rows * 2).reshape(n_rows, 2)
+            exc_ids = self._packed_read(int(meta["exc_ids_off"]), exc_count * 4).view(np.uint32)
+            exc_vals = self._packed_read(int(meta["exc_vals_off"]), exc_count * 8).reshape(exc_count, 8)
+            tab = EngramScaleTable.from_arrays(np.array(meta["table"], np.uint8), packed, exc_ids, exc_vals)
+            print(f"[rank {self.rank}] engram packed scales L{L}: loaded {tab.packed.nbytes/1e6:.0f} MB RAM "
+                  f"from container ({exc_count} exc) in {(time.monotonic()-t0)*1e3:.0f} ms",
+                  file=sys.stderr, flush=True)
+            return tab
         fname = self.index[name]
         h = self.header(fname)[name]
         n_rows = int(h["shape"][0])
@@ -301,15 +362,25 @@ class DeepSeekV41:
 
     def _pread_tensor_into(self, name, dst_u8):
         """Read tensor directly from NVMe via os.pread + POSIX_FADV_DONTNEED (zero page-cache pollution!)."""
-        fname = self.index[name]
-        h = self.header(fname)[name]
-        pair = self.raw_fds.get(fname)
-        if pair is None:
-            fd = os.open(os.path.join(self.path, fname), os.O_RDONLY | os.O_CLOEXEC)
-            hdr_len = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
-            pair = (fd, 8 + hdr_len)
-            self.raw_fds[fname] = pair
-        fd, base = pair
+        if self._packed is not None:
+            fname = "model.athena"
+            h = self._packed["tensors"][name]
+            pair = self.raw_fds.get(fname)
+            if pair is None:
+                fd = os.open(self._packed_path, os.O_RDONLY | os.O_CLOEXEC)
+                pair = (fd, 0)
+                self.raw_fds[fname] = pair
+            fd, base = pair
+        else:
+            fname = self.index[name]
+            h = self.header(fname)[name]
+            pair = self.raw_fds.get(fname)
+            if pair is None:
+                fd = os.open(os.path.join(self.path, fname), os.O_RDONLY | os.O_CLOEXEC)
+                hdr_len = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
+                pair = (fd, 8 + hdr_len)
+                self.raw_fds[fname] = pair
+            fd, base = pair
         lo, hi = h["data_offsets"]
         nbytes = hi - lo
         off = base + lo
@@ -959,6 +1030,28 @@ class DeepSeekV41:
     def _init_expert_repack(self):
         """Open per-rank v2 contiguous expert store (weights-first + compressed E8M0 scales)."""
         if os.environ.get("ATHENA_REPACK", "1") == "0":
+            return
+        if self._packed is not None:
+            offs, slot_sz = self._ensure_exp_layout()
+            exp_wb = offs[4][1]
+            exp = self._packed["experts"]
+            if int(exp.get("version", 0)) != 2 or exp.get("layout") != "weights_first_compressed_scales":
+                raise RuntimeError("unsupported packed container expert layout")
+            if int(exp["weights_bytes"]) != exp_wb or int(exp.get("slot_bytes", slot_sz)) != slot_sz:
+                raise RuntimeError("packed container expert size mismatch")
+            idx = {}
+            for entries in exp["ranks"].values():
+                for L, e, off, sl in entries:
+                    idx[(int(L), int(e))] = (int(off), int(sl))
+            fd = os.open(self._packed_path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+            self._repack_idx = idx
+            self._repack_fd = fd
+            self._repack_weights_bytes = int(exp["weights_bytes"])
+            self._repack_slot_bytes = int(exp["slot_bytes"])
+            store_b = sum(self._repack_weights_bytes + ((sl + 4095) & ~4095) for _, sl in idx.values())
+            print(f"[rank {self.rank}] packed single-file expert store: {len(idx)} records (all ranks, "
+                  f"{store_b/1e9:.1f} GB compressed), owners_map={exp.get('owners_map')}",
+                  file=sys.stderr, flush=True)
             return
         env_dir = os.environ.get("ATHENA_REPACK_DIR")
         if env_dir:
