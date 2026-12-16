@@ -124,24 +124,57 @@ def main():
         print(f"[verify] engram scales L{L}: OK ({len(rows)} rows, {bits}-bit, {ec} exceptions, "
               f"{int(raw_ids.size)} raw, {tab.nbytes/1e6:.0f} MB RAM)", flush=True)
 
-    # 3. experts (both ranks)
+    # 3. experts (unified file or split common + rank files)
     exp = hdr["experts"]
     wb = int(exp["weights_bytes"])
     sb = int(exp["slot_bytes"])
     W, S = 5898240, 368640
-    total_entries = sum(len(v) for v in exp["ranks"].values())
-    if total_entries != 15360:
-        raise SystemExit(f"expected 15360 expert entries, got {total_entries}")
-    all_entries = [tuple(x) for v in exp["ranks"].values() for x in v]
-    picks = [all_entries[int(i)] for i in rng.integers(0, len(all_entries), size=a.sample_experts)]
-    l38 = [x for x in all_entries if int(x[0]) == 38][:2]
+    # groups: (rank_or_None, path, file_handle, entries)
+    groups = []
+    if exp.get("mode") == "split":
+        base_dir = os.path.dirname(path)
+        pattern = exp.get("rank_file_pattern", "experts_rank{rank}.bin")
+        rank_counts = exp.get("rank_counts") or {}
+        for r in (0, 1):
+            rp = os.path.join(base_dir, pattern.format(rank=r))
+            if not os.path.isfile(rp):
+                continue
+            rh, rh_hl = read_header(rp)
+            if (rh.get("format") != "athena-experts" or int(rh.get("version", 0)) != 1 or
+                    int(rh.get("rank", -1)) != r or rh.get("layout") != exp.get("layout") or
+                    int(rh.get("weights_bytes", -1)) != wb or int(rh.get("slot_bytes", -1)) != sb):
+                raise SystemExit(f"bad split expert header {rp}")
+            ents = rh.get("entries") or []
+            if "rank_counts" in rank_counts and len(ents) != int(rank_counts[str(r)]):
+                raise SystemExit(f"rank {r} entry count {len(ents)} != {rank_counts[str(r)]}")
+            groups.append((r, rp, open(rp, "rb"), ents))
+        if not groups:
+            raise SystemExit(f"split container: no expert rank files ({pattern}) found in {base_dir}")
+        present = ",".join(str(g[0]) for g in groups)
+        total_entries = sum(len(g[3]) for g in groups)
+        if len(groups) == 2 and total_entries != 15360:
+            raise SystemExit(f"expected 15360 split expert entries across both ranks, got {total_entries}")
+        print(f"[verify] split expert files present: rank(s) {present}, {total_entries} records in local file(s)", flush=True)
+    else:
+        ents = [tuple(x) for v in exp["ranks"].values() for x in v]
+        total_entries = len(ents)
+        if total_entries != 15360:
+            raise SystemExit(f"expected 15360 expert entries, got {total_entries}")
+        groups = [(None, path, cf, ents)]
+    flat_entries = []
+    for r, rp, fh, ents in groups:
+        for ent in ents:
+            flat_entries.append((int(ent[0]), int(ent[1]), int(ent[2]), int(ent[3]), fh, r))
+    picks = [flat_entries[int(i)] for i in rng.integers(0, len(flat_entries), size=max(1, a.sample_experts))]
+    l38 = [x for x in flat_entries if x[0] == 38][:2]
     picks += [x for x in l38 if x not in picks]
-    for L, e, off, sl in picks:
-        L, e, off, sl = int(L), int(e), int(off), int(sl)
+    for L, e, off, sl, fh, r in picks:
         if off % 4096:
             raise SystemExit(f"unaligned expert offset L={L} e={e}")
-        cf.seek(off); rw = cf.read(wb)
-        cf.seek(off + wb); blob = cf.read(sl)
+        fh.seek(off); rw = fh.read(wb)
+        fh.seek(off + wb); blob = fh.read(sl)
+        if len(rw) != wb or len(blob) != sl:
+            raise SystemExit(f"short expert record L={L} e={e} rank={r} off={off}")
         slot = np.empty(3 * (W + S), dtype=np.uint8)
         slot[:wb] = np.frombuffer(rw, dtype=np.uint8)
         wv = [slot[0:W], slot[W:2 * W], slot[2 * W:3 * W]]
@@ -160,9 +193,12 @@ def main():
                 sf.seek(soff)
                 if sf.read(nb) != arr.tobytes():
                     raise SystemExit(f"expert scale mismatch L={L} e={e} {tn}")
-    print(f"[verify] experts OK: {total_entries} records, {len(picks)} sampled bit-exact (weights+scales, both ranks)", flush=True)
+    for _, _, fh, _ in groups:
+        if fh is not cf:
+            fh.close()
+    print(f"[verify] experts OK: {total_entries} records checked, {len(picks)} sampled bit-exact "
+          f"(weights+scales{', both ranks' if len(groups) == 2 else ''})", flush=True)
     print("[verify] ALL OK", flush=True)
-
 
 if __name__ == "__main__":
     main()

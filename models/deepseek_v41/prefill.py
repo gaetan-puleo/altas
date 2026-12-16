@@ -666,11 +666,15 @@ class PrefillRunner:
             by_w = np.argsort(-cnt_all, kind="stable")
             load = [0.0, 0.0]; inv_cap = [1.0, 1.0]
             e_owner = np.empty(len(u_all), dtype=np.int8); ho_L = m.hot_owner[L]
+            strict_own = getattr(m, "_strict_owners", False)
             for idx_u in by_w.tolist():
                 eid = int(u_all[idx_u]); w_cost = 18.0 + float(cnt_all[idx_u]) * 0.25
                 pref = int(ho_L[eid]); pref = pref if pref >= 0 else (eid & 1)
                 other = 1 - pref
-                r_pick = pref if load[pref] * inv_cap[pref] <= load[other] * inv_cap[other] * 1.15 else other
+                if strict_own:
+                    r_pick = pref
+                else:
+                    r_pick = pref if load[pref] * inv_cap[pref] <= load[other] * inv_cap[other] * 1.15 else other
                 e_owner[idx_u] = r_pick; load[r_pick] += w_cost
             mask = e_owner[inv_idx] == m.rank
             le, lt, lw = flat_e[mask], flat_t[mask], flat_w[mask]
@@ -1074,14 +1078,15 @@ class PrefillRunner:
                 inv_cap = [1.0, 1.0]
                 e_owner = np.empty(len(u_all), dtype=np.int8)
                 ho_L = m.hot_owner[L]
+                strict_own = getattr(m, "_strict_owners", False)
                 for idx_u in by_w.tolist():
                     eid = int(u_all[idx_u])
                     w_cost = 18.0 + float(cnt_all[idx_u]) * 0.25  # weight-read + compute cost
                     pref = int(ho_L[eid])
                     if pref < 0: pref = eid & 1
-                    # Keep preferred owner unless it creates >15% imbalance
+                    # Keep preferred owner unless it creates >15% imbalance (never in split strict mode)
                     other = 1 - pref
-                    if load[pref] * inv_cap[pref] <= load[other] * inv_cap[other] * 1.15:
+                    if strict_own or load[pref] * inv_cap[pref] <= load[other] * inv_cap[other] * 1.15:
                         r_pick = pref
                     else:
                         r_pick = other

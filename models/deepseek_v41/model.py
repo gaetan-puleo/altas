@@ -218,14 +218,24 @@ class DeepSeekV41:
         self._packed_fh = None
         self._packed_raw_fd = None
         packed_p = os.path.join(weights_dir, "model.athena")
-        if os.environ.get("ATHENA_PACKED", "1") != "0" and os.path.isfile(packed_p):
-            self._packed_path = packed_p
-            with open(packed_p, "rb") as fh:
+        common_p = os.path.join(weights_dir, "common.athena")
+        sel_packed = None
+        if os.environ.get("ATHENA_PACKED", "1") != "0":
+            if os.path.isfile(packed_p):
+                sel_packed = packed_p
+            elif os.path.isfile(common_p):
+                sel_packed = common_p
+        if sel_packed is not None:
+            self._packed_path = sel_packed
+            with open(sel_packed, "rb") as fh:
                 hl = struct.unpack("<Q", fh.read(8))[0]
                 self._packed = json.loads(fh.read(hl))
             if self._packed.get("format") != "athena-pack" or int(self._packed.get("version", 0)) != 1:
-                raise RuntimeError(f"unsupported packed container {packed_p}")
-            self.index = {name: "model.athena" for name in self._packed["tensors"]}
+                raise RuntimeError(f"unsupported packed container {sel_packed}")
+            if os.path.basename(sel_packed) == "common.athena":
+                if (self._packed.get("experts") or {}).get("mode") != "split":
+                    raise RuntimeError(f"common.athena without split expert metadata: {sel_packed}")
+            self.index = {name: os.path.basename(sel_packed) for name in self._packed["tensors"]}
         else:
             self.index = json.load(open(os.path.join(weights_dir, "model.safetensors.index.json")))["weight_map"]
         self.shards = {}
@@ -243,6 +253,7 @@ class DeepSeekV41:
         self._repack_fd = None
         self._repack_weights_bytes = 17694720
         self._repack_slot_bytes = 18800640
+        self._strict_owners = False  # split common+own-rank container: never spill to other rank
         if load_weights:
             self.load_all()
 
@@ -1049,6 +1060,34 @@ class DeepSeekV41:
                 raise RuntimeError("unsupported packed container expert layout")
             if int(exp["weights_bytes"]) != exp_wb or int(exp.get("slot_bytes", slot_sz)) != slot_sz:
                 raise RuntimeError("packed container expert size mismatch")
+            if exp.get("mode") == "split":
+                pat = exp.get("rank_file_pattern", "experts_rank{rank}.bin")
+                rpath = os.path.join(os.path.dirname(os.path.abspath(self._packed_path)),
+                                     pat.format(rank=self.rank))
+                if not os.path.isfile(rpath):
+                    raise RuntimeError(f"[rank {self.rank}] split container missing local expert file {rpath} "
+                                       f"(needed for rank {self.rank})")
+                with open(rpath, "rb") as fh:
+                    hl = struct.unpack("<Q", fh.read(8))[0]
+                    rh = json.loads(fh.read(hl))
+                if (rh.get("format") != "athena-experts" or int(rh.get("version", 0)) != 1 or
+                        int(rh.get("rank", -1)) != self.rank or
+                        rh.get("layout") != exp.get("layout") or
+                        int(rh.get("weights_bytes", -1)) != int(exp["weights_bytes"]) or
+                        int(rh.get("slot_bytes", -1)) != int(exp["slot_bytes"])):
+                    raise RuntimeError(f"bad split expert file {rpath}")
+                idx = {(int(L), int(e)): (int(off), int(sl)) for L, e, off, sl in rh["entries"]}
+                fd = os.open(rpath, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+                self._repack_idx = idx
+                self._repack_fd = fd
+                self._repack_weights_bytes = int(exp["weights_bytes"])
+                self._repack_slot_bytes = int(exp["slot_bytes"])
+                self._strict_owners = True
+                store_b = sum(self._repack_weights_bytes + ((sl + 4095) & ~4095) for _, sl in idx.values())
+                print(f"[rank {self.rank}] packed split expert store: {len(idx)} records (rank {self.rank}, "
+                      f"{store_b/1e9:.1f} GB compressed), owners_map={exp.get('owners_map')}",
+                      file=sys.stderr, flush=True)
+                return
             idx = {}
             for entries in exp["ranks"].values():
                 for L, e, off, sl in entries:
@@ -1127,6 +1166,9 @@ class DeepSeekV41:
             _preadv_into(self._repack_fd, ((dst, wb), (sptr, need)), off, f"L={L} e={eid}")
             decode_scales_into(memoryview(smm)[:scale_len], (slot[1], slot[3], slot[5]))
             return
+        if getattr(self, "_strict_owners", False):
+            raise RuntimeError(f"[rank {self.rank}] expert L={L} e={eid} absent from local split expert file "
+                               f"(strict ownership violation)")
         p = f"layers.{L}.ffn.experts.{eid}"
         items = []
         for idx, tn in enumerate(("w1.weight", "w1.scale", "w3.weight", "w3.scale", "w2.weight", "w2.scale")):
@@ -1416,6 +1458,9 @@ class DeepSeekV41:
         """Cache-aware expert assignment across ranks (0 SSD reads when either machine already holds it hot!)."""
         if self.world == 1:
             return [0] * len(eids)
+        if getattr(self, "_strict_owners", False):
+            return [int(self.hot_owner[L, eid]) if int(self.hot_owner[L, eid]) >= 0 else (eid % self.world)
+                    for eid in eids]
         who = []
         for eid in eids:
             ho = int(self.hot_owner[L, eid])
