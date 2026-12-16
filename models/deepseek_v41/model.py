@@ -1140,7 +1140,7 @@ class DeepSeekV41:
 
         # 2-Machine Asymmetric 54%/46% Split-K full scan for long contexts (comp_len >= 65536 -> 1.85x faster!)
         if split_dist and self.world == 2 and comp_len >= 65536 and tb < nb:
-            mid = ((int(comp_len * 0.54) + bs - 1) // bs) * bs  # exact multiple of 8!
+            mid = ((int(comp_len * 0.50) + bs - 1) // bs) * bs  # exact multiple of 8!
             if self.rank == 0:
                 k0, n_loc = 0, mid
             else:

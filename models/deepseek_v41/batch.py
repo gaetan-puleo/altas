@@ -742,7 +742,7 @@ class BatchDecodeRunner:
             # Split-Batch GPU Indexer when long context
             if d["has_idx"] and not fast_ctx:
                 if m.world == 2 and N >= 2:
-                    b_split = (N * 54 + 50) // 100
+                    b_split = N // 2
                     my_ts = range(0, b_split) if m.rank == 0 else range(b_split, N)
                     peer_ts = range(b_split, N) if m.rank == 0 else range(0, b_split)
                     tk_cap = hp["index_topk"]; bs_c = hp["cand_block_size"]; tb_cap = hp["cand_topk_blocks"]
@@ -1397,7 +1397,7 @@ class BatchDecodeRunner:
                 g.launch("k_rope_multi", (inh, B, 1), (32, 1, 1), [self.lg_iq, m.rope_cmp[0], m.rope_cmp[1], inh, ihd, hp["rope_dim"], self.pos_arr, 0])
                 g.barrier()
                 if m.world == 2:
-                    b_split = (B * 54 + 50) // 100
+                    b_split = B // 2
                     my_bs = range(0, b_split) if m.rank == 0 else range(b_split, B)
                     peer_bs = range(b_split, B) if m.rank == 0 else range(0, b_split)
                     tk_cap = hp["index_topk"]; bs_c = hp["cand_block_size"]; tb_cap = hp["cand_topk_blocks"]
@@ -2031,10 +2031,14 @@ class DS41ServeAdapter:
             self.m.link.send_cmd(CMD_SRV_SLOT_OP, "<iii", op_code, sid, arg)
 
     def clear_slot(self, sid):
+        if self._active_sid == sid:
+            self._active_sid = None
         self._slot_rpc(0, sid, 0)
         self.slots[sid].clear()
 
     def snapshot_slot(self, sid):
+        if self._active_sid == sid:
+            self._flush_active()
         self._snap_counter += 1
         snap_id = self._snap_counter
         self._slot_rpc(3, sid, snap_id)
@@ -2042,6 +2046,8 @@ class DS41ServeAdapter:
         return (snap_id, snap), list(self.slots[sid].tokens)
 
     def restore_slot(self, sid, snap_pair):
+        if self._active_sid == sid:
+            self._active_sid = None
         snap_id, snap = snap_pair
         self._slot_rpc(4, sid, snap_id)
         self.slots[sid].restore(snap)
@@ -2052,16 +2058,28 @@ class DS41ServeAdapter:
             snap_id, _ = snap_pair
             self._slot_rpc(5, 0, snap_id)
 
+    def _flush_active(self):
+        """Flush currently bound active slot back to its DS41KVSlot (no-op if none bound)."""
+        if self._active_sid is not None:
+            sid = self._active_sid
+            self._slot_rpc(2, sid, 0)
+            self.slots[sid].copy_from_active()
+            self._active_sid = None
+
     def _bind(self, sid):
-        """Ensure slot `sid` is loaded into m's native active buffers (0-copy if sid == 0!)."""
+        """Ensure slot `sid` is loaded into m's native active buffers (0-copy when already bound!)."""
+        if self._active_sid == sid:
+            return
+        if self._active_sid is not None:
+            self._flush_active()
         self._slot_rpc(1, sid, 0)
         self.slots[sid].copy_to_active()
         self._active_sid = sid
 
     def _unbind(self, sid):
-        """Flush m's native active buffers back to slot `sid` (0-copy if sid == 0!)."""
-        self._slot_rpc(2, sid, 0)
-        self.slots[sid].copy_from_active()
+        """Flush m's native active buffers back to slot `sid`."""
+        if self._active_sid == sid:
+            self._flush_active()
 
     # ---- Prefill & Decode hooks ----
     def prefill_slot(self, sid, token_ids, cached_len, req):
@@ -2145,11 +2163,11 @@ class DS41ServeAdapter:
         if use_ds:
             if m.world > 1: m.link.send_cmd(CMD_DSPARK_FEED, "<iii", 0, 0, p_cur)
             m.dspark.feed_main(m.cap_h1[0], m.cap_h1[1], m.cap_h1[2], p_cur)
-        self._unbind(sid)
         return first_tok, turn_snap
 
     def step_decode_dspark_batch(self, slot_ids, last_tokens, draft_k=3):
         """TRUE 1-PASS Multi-conversation Batched DSpark for B = 1..16 simultaneous greedy conversations!"""
+        self._flush_active()
         m = self.m
         B = len(slot_ids)
         if not self.dspark_enabled or m.dspark is None or not m.dspark.loaded or B > 16:
@@ -2193,7 +2211,6 @@ class DS41ServeAdapter:
             m._kv_tokens.append(nxt)
             if m.world > 1: m.link.send_cmd(CMD_DSPARK_FEED, "<iii", 0, 0, p0)
             m.dspark.feed_main(m.cap_h1[0], m.cap_h1[1], m.cap_h1[2], p0)
-            self._unbind(sid)
             return [nxt], nxt
 
         max_k = vf.max_k - 1
@@ -2234,7 +2251,6 @@ class DS41ServeAdapter:
             if m.world > 1: m.link.send_cmd(CMD_DSPARK_FEED, "<iii", 0, 0, pos0)
             m.dspark.feed_main(m.cap_h1[0], m.cap_h1[1], m.cap_h1[2], pos0)
             m._kv_tokens.append(nxt)
-            self._unbind(sid)
             return [nxt], pred
 
         seq = [nxt] + drafts; K = len(seq)
@@ -2260,7 +2276,6 @@ class DS41ServeAdapter:
         vf.commit(new_pos)
         if m.world > 1: m.link.send_cmd(CMD_REWIND, "<i", new_pos)
         m._kv_tokens.extend(em_kv)
-        self._unbind(sid)
         return em_kv, preds[acc]
 
     def step_batch(self, slot_ids, token_ids, reqs):
@@ -2287,10 +2302,10 @@ class DS41ServeAdapter:
             if self.dspark_enabled and m.dspark is not None and m.dspark.loaded:
                 if m.world > 1: m.link.send_cmd(CMD_DSPARK_FEED, "<iii", 0, 0, p_cur)
                 m.dspark.feed_main(m.cap_h1[0], m.cap_h1[1], m.cap_h1[2], p_cur)
-            self._unbind(sid)
             return [nxt]
 
-        # B >= 2 simultaneous conversations -> ONE shared-weight BatchDecodeRunner pass!
+        # B >= 2 simultaneous conversations -> flush any active single-slot bind first!
+        self._flush_active()
         any_sample = any(r.temperature > 0.0 or r.presence_penalty != 0.0 for r in reqs)
         slots = [self.slots[sid] for sid in slot_ids]
         if m.world > 1:

@@ -464,8 +464,9 @@ class PrefillRunner:
         lim_bits = _fbits(hp["swiglu_limit"]); eps_bits = _fbits(hp["norm_eps"]); attn_scale = _fbits(hd ** -0.5)
         enc_layers = hp["n_layers"] // 2
 
-        # 56%/44% split (both exact multiples of 128 when M_full is multiple of 256!)
-        M0 = max(128, min(M_full - 128, ((int(M_full * 0.56) + 64) // 128) * 128))
+        # Causal-aware SP split: 50/50 for M <= 1024 (no indexer, equal work); 56/44 for M > 1024 (Rank 1 pays causal KV + indexer!)
+        r0_frac = 0.50 if M_full <= 1024 else 0.56
+        M0 = max(128, min(M_full - 128, ((int(M_full * r0_frac) + 64) // 128) * 128))
         M1 = M_full - M0
         M_max = max(M0, M1)
         self._ensure_sp_encoder(M_max)
@@ -613,6 +614,7 @@ class PrefillRunner:
             g.launch("k_f32_to_bf16", ((M_pad * dim + 511) // 512, 1, 1), (256, 1, 1), [self.xn_f32, self.sp_xn_bf_tx, M_pad * dim])
             g.barrier()
             g.launch("k_wmma_bf16_gemm", ((hp["n_routed"] + 127) // 128, M_pad // 128, 1), (256, 1, 1), [self.sp_xn_bf_tx, d["gate_w"], self.gate_f32, M_pad, hp["n_routed"], dim])
+            fence_g = g.submit()
             w1, n1, k1 = sw["sh_w1"]; w3, n3, k3 = sw["sh_w3"]; w2, n2, k2 = sw["sh_w2"]
             g.launch("k_wmma_fp8_v2", ((n1 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w1, self.sp_sh1, M_pad, n1, k1])
             g.launch("k_wmma_fp8_v2", ((n3 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w3, self.sp_sh3, M_pad, n3, k3])
@@ -622,7 +624,8 @@ class PrefillRunner:
             g.launch("k_f32_to_bf16", ((M_pad * inter + 511) // 512, 1, 1), (256, 1, 1), [self.sp_sha, self.e_ha_bf, M_pad * inter])
             g.barrier()
             g.launch("k_wmma_fp8_v2", ((n2 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
-            g.finish()
+            g._kick()
+            g.wait(fence_g)
             T["ffn_sh"] += time.perf_counter() - t0
 
             # 5. ZERO-COPY EP=2 MoE Exchange 1 (runs IN PARALLEL with sh_w1/sh_w3/sh_w2 on GPU!)
@@ -656,13 +659,13 @@ class PrefillRunner:
             g.launch("k_zero_f32", ((M_full * dim + 1023) // 1024, 1, 1), (256, 1, 1), [self.sp_moe_all, M_full * dim])
             g.barrier()
 
-            # 54%/46% load-balanced EP=2 MoE across ALL M_full tokens!
+            # Symmetric 50%/50% load-balanced EP=2 MoE across ALL M_full tokens!
             flat_t = np.repeat(np.arange(M_full, dtype=np.int32), n_act)
             flat_e = top_e_all.reshape(-1)
             flat_w = tw_all.reshape(-1)
             u_all, inv_idx, cnt_all = np.unique(flat_e, return_inverse=True, return_counts=True)
             by_w = np.argsort(-cnt_all, kind="stable")
-            load = [0.0, 0.0]; inv_cap = [1.0 / 0.54, 1.0 / 0.46]
+            load = [0.0, 0.0]; inv_cap = [1.0, 1.0]
             e_owner = np.empty(len(u_all), dtype=np.int8); ho_L = m.hot_owner[L]
             for idx_u in by_w.tolist():
                 eid = int(u_all[idx_u]); w_cost = 18.0 + float(cnt_all[idx_u]) * 0.25
@@ -692,12 +695,7 @@ class PrefillRunner:
                 ex_b = self.e_x_bf.ctypes.data; e1_b = self.e_h1.ctypes.data; e3_b = self.e_h3.ctypes.data
                 xn_b = self.sp_xn_all.ctypes.data
                 for sl, s0, cnt in zip(slots, starts.tolist(), counts.tolist()):
-                    if cnt >= 129:
-                        gy = (cnt + 63) // 64
-                        x_p = ex_b + s0 * dim * 2; h1_p = e1_b + s0 * inter * 4; h3_p = e3_b + s0 * inter * 4
-                        g.launch("k_wmma_mxfp4_v2", ((inter + 127) // 128, gy, 1), (256, 1, 1), [x_p, sl[0], sl[1], h1_p, cnt, inter, dim])
-                        g.launch("k_wmma_mxfp4_v2", ((inter + 127) // 128, gy, 1), (256, 1, 1), [x_p, sl[2], sl[3], h3_p, cnt, inter, dim])
-                    elif cnt >= 65:
+                    if cnt >= 65:
                         gy = (cnt + 127) // 128
                         x_p = ex_b + s0 * dim * 2; h1_p = e1_b + s0 * inter * 4; h3_p = e3_b + s0 * inter * 4
                         g.launch("k_wmma_mxfp4_gemm_128", ((inter + 127) // 128, gy, 1), (256, 1, 1), [x_p, sl[0], sl[1], h1_p, cnt, inter, dim])
@@ -723,10 +721,7 @@ class PrefillRunner:
 
                 hab_b = self.e_ha_bf.ctypes.data; haf_b = self.e_ha.ctypes.data; eo_b = self.e_out.ctypes.data
                 for sl, s0, cnt in zip(slots, starts.tolist(), counts.tolist()):
-                    if cnt >= 129:
-                        gy = (cnt + 63) // 64
-                        g.launch("k_wmma_mxfp4_v2", ((dim + 127) // 128, gy, 1), (256, 1, 1), [hab_b + s0 * inter * 2, sl[4], sl[5], eo_b + s0 * dim * 4, cnt, dim, inter])
-                    elif cnt >= 65:
+                    if cnt >= 65:
                         gy = (cnt + 127) // 128
                         g.launch("k_wmma_mxfp4_gemm_128", ((dim + 127) // 128, gy, 1), (256, 1, 1), [hab_b + s0 * inter * 2, sl[4], sl[5], eo_b + s0 * dim * 4, cnt, dim, inter])
                     elif cnt >= 33:
@@ -1074,8 +1069,8 @@ class PrefillRunner:
                 # Sort unique experts by token count descending (heavy experts placed first -> perfect balance!)
                 by_w = np.argsort(-cnt_all, kind="stable")
                 load = [0.0, 0.0]
-                # Target ratio: rank 0 (BIOS 3.10) gets 54%, rank 1 (BIOS 1.07) gets 46%
-                inv_cap = [1.0 / 0.54, 1.0 / 0.46]
+                # Symmetric 50%/50% target ratio (both Strix Halos measured 233-235 GB/s!)
+                inv_cap = [1.0, 1.0]
                 e_owner = np.empty(len(u_all), dtype=np.int8)
                 ho_L = m.hot_owner[L]
                 for idx_u in by_w.tolist():
@@ -1183,7 +1178,14 @@ class PrefillRunner:
         g.barrier()
         m._rmsnorm(m.s_x, m.final_norm, m.s_xn, dim)
         g.barrier()
-        m._bf16(m.head_w, m.s_xn, m.s_logits, m.local_vocab, dim)
+        g.launch("k_head_i6_s1_t1", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
+                 [m.head_i6, m.head_sc6, m.s_xn, m.s_head_ap, m.local_vocab, dim])
+        g.barrier()
+        g.launch("k_head_thr", (1, 1, 1), (256, 1, 1),
+                 [m.s_head_ap, m.head_bd6, m.s_xn, m.s_head_thr, m.local_vocab, dim, 0])
+        g.barrier()
+        g.launch("k_head_i6_s2", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
+                 [m.head_w, m.s_xn, m.s_head_ap, m.head_bd6, m.s_head_thr, m.s_logits, m.local_vocab, dim])
         g.barrier()
         g.launch("k_argmax_batch", (1, 1, 1), (256, 1, 1), [m.s_logits, m.s_am_id, m.s_am_val, m.local_vocab])
         g.finish()
