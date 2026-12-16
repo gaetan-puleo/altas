@@ -1316,7 +1316,7 @@ class DeepSeekV41:
         cap = min(want, 32)
         if len(self._pf_tmp_slots) < cap:
             offs, slot_sz = self._ensure_exp_layout()
-            if not hasattr(self, "_pf_tmp_slab"):
+            if getattr(self, "_pf_tmp_slab", None) is None:
                 self.gpu.finish()
                 self._pf_tmp_slab = self.gpu.alloc(slot_sz * 32, np.uint8, MEM_CACHED)
                 for idx in range(32):
@@ -1982,6 +1982,29 @@ class DeepSeekV41:
         self._pf_runner = PrefillRunner(self, batch_size=want, ubatch_size=ub)
         return self._pf_runner
 
+    def _release_prefill_scratch(self):
+        """Free PrefillRunner GPU buffers + prefill-only expert tmp slab once prefill/DSpark seed is done.
+        Dense SP-Encoder weights (m._sp_weights) stay cached on the model for fast subsequent long prompts."""
+        pf = self._pf_runner
+        self._pf_runner = None
+        if pf is not None:
+            try:
+                pf.close()
+            except Exception:
+                pass
+        slab = getattr(self, "_pf_tmp_slab", None)
+        self._pf_tmp_slots = []
+        self._pf_tmp_slab = None
+        if slab is not None:
+            try:
+                self.gpu.finish()
+            except Exception:
+                pass
+            try:
+                self.gpu.free(slab)
+            except Exception:
+                pass
+
     def _seed_dspark_from_prefill(self):
         """Feed captured layers 37..39 cone (<=128 tokens) from PrefillRunner into DSpark in chunks of 6 (~15 ms!)."""
         if self.dspark is None or not self.dspark.loaded or self._pf_runner is None:
@@ -2288,6 +2311,7 @@ class DeepSeekV41:
                 if self.world > 1:
                     self.link.send_cmd(CMD_CED_DSPARK_SEED)
                 self._seed_dspark_from_prefill()
+            self._release_prefill_scratch()
             # Save turn-boundary snapshot right before the final token (e.g. <think>)!
             if use_prefix_cache:
                 if self.world > 1:
@@ -2710,6 +2734,8 @@ class DeepSeekV41:
                 self._ensure_prefill_runner(n)
                 logits = self._pf_runner.run(ids, ced=(op != CMD_PREFILL_FULL), capture_dspark=(op == CMD_PREFILL_DSPARK))
                 self.greedy_token(logits)
+                if op != CMD_PREFILL_DSPARK:
+                    self._release_prefill_scratch()
             elif op == CMD_SNAP_SAVE:
                 self.save_snapshot()
             elif op == CMD_SNAP_RESTORE:
@@ -2717,6 +2743,7 @@ class DeepSeekV41:
                 self.restore_snapshot(sidx)
             elif op == CMD_CED_DSPARK_SEED:
                 self._seed_dspark_from_prefill()
+                self._release_prefill_scratch()
             elif op == CMD_STEP_FULL:
                 if len(payload) == 4:
                     (tid,) = struct.unpack("<i", payload)

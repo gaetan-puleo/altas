@@ -49,7 +49,6 @@ class PrefillRunner:
             self.post_b = _alloc((B, hc), np.float32, MEM_CACHED)
             self.comb_b = _alloc((B, hc, hc), np.float32, MEM_CACHED)
             self.rsq_b = _alloc(B, np.float32, MEM_CACHED)
-            self.mix128 = _alloc((B, 128), np.float32, MEM_CACHED)
             self.mix24 = _alloc((B, 24), np.float32, MEM_CACHED)
 
             self.x_f32 = _alloc((B, dim), np.float32, MEM_CACHED)
@@ -87,10 +86,10 @@ class PrefillRunner:
             self.hc_ffn_bf = []
             for d in model.layers:
                 for key, dst_list in (("hc_attn_fn", self.hc_attn_bf), ("hc_ffn_fn", self.hc_ffn_bf)):
-                    w_pad = _alloc((128, hc * dim), np.uint16, MEM_CACHED)
                     src = np.asarray(d[key], np.float32)
-                    w_pad[:24] = (src.view(np.uint32) >> 16).astype(np.uint16)
-                    dst_list.append(w_pad)
+                    w_bf = _alloc((src.shape[0], hc * dim), np.uint16, MEM_CACHED)
+                    w_bf[:] = (src.view(np.uint32) >> 16).astype(np.uint16)
+                    dst_list.append(w_bf)
 
             self.eng_ew_u8 = _alloc((B, 6144), np.uint8, MEM_CACHED)
             self.eng_es_u8 = _alloc((B, 192), np.uint8, MEM_CACHED)
@@ -114,15 +113,15 @@ class PrefillRunner:
             self.dsa_ckv_fp4 = _alloc((B, 288), np.uint8, MEM_CACHED)
             self.dsa_ik_q = _alloc((B, 64), np.uint8, MEM_CACHED)
             self.dsa_ik_s = _alloc((B, 4), np.uint8, MEM_CACHED)
-            self.dsa_iw128 = _alloc((U, 128), np.float32, MEM_CACHED)
             self.dsa_isc_b = _alloc((64, B), np.float32, MEM_CACHED)
             self.dsa_bm_b = _alloc((64, (B + 7) // 8), np.float32, MEM_CACHED)
             self._dsa_ar = np.arange(B + hp["window"] + 16, dtype=np.int32)
             self.dsa_wproj_bf = {}
+            inh_w = hp["index_n_heads"]
             for L_i, d_i in enumerate(model.layers):
                 if d_i["has_idx"]:
-                    wp = _alloc((128, dim), np.uint16, MEM_CACHED)
-                    wp[:hp["index_n_heads"]] = d_i["idx_wproj"]
+                    wp = _alloc((inh_w, dim), np.uint16, MEM_CACHED)
+                    wp[:] = d_i["idx_wproj"][:inh_w]
                     self.dsa_wproj_bf[L_i] = wp
             self.eng_qk_gpu = {}
             for L_i, d_i in enumerate(model.layers):
@@ -208,8 +207,7 @@ class PrefillRunner:
         hp = self.m.hp
         dim, hc = hp["dim"], hp["hc"]
         hc_dim = hc * dim
-        self._wmma_bf16(hc_bf, 128, hc_dim, h_buf, self.mix128, M_pad)
-        g.launch("k_copy_slice2d", (1, M, 1), (256, 1, 1), [self.mix128, self.mix24, 128, 24, 0, 0, 24])
+        self._wmma_bf16(hc_bf, hc_bf.shape[0], hc_dim, h_buf, self.mix24, M_pad)
         g.launch("k_vec_ss_batch", (M, 1, 1), (256, 1, 1), [h_buf, self.rsq_b, hc_dim, _fbits(hp["norm_eps"])])
         g.launch("k_hc_batch_pre", ((dim + 255) // 256, M, 1), (256, 1, 1), [h_buf, pre_in, x_out, dim])
         g.barrier()
@@ -309,8 +307,7 @@ class PrefillRunner:
             need_idx = (max_cl > tk_max) or (L == hp["cand_src"] and (max_cl + bs - 1) // bs > tb_max)
             if need_idx:
                 self._wmma_fp8(d["idx_wq_b"], qrn_u, self.dsa_iq[:upad].reshape(upad, inh * ihd), upad)
-                self._wmma_bf16(self.dsa_wproj_bf[L], 128, dim, x_u, self.dsa_iw128, upad)
-                g.launch("k_copy_slice2d", (1, um, 1), (256, 1, 1), [self.dsa_iw128, self.dsa_iw, 128, inh, 0, 0, inh])
+                self._wmma_bf16(self.dsa_wproj_bf[L], inh, dim, x_u, self.dsa_iw, upad)
                 g.barrier()
                 g.launch("k_rope_batch", (inh, um, 1), (32, 1, 1), [self.dsa_iq, m.rope_cmp[0], m.rope_cmp[1], inh, ihd, hp["rope_dim"], pos_u, 0])
                 g.barrier()

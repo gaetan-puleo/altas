@@ -7,9 +7,40 @@ E8M0 exponent values (117..122) and the top-4 account for >99.998% of bytes, so 
 row into 2 bytes (8 x 2-bit codes) + a tiny exception table is lossless and fits in ~768 MB
 per layer of RAM, turning scale lookups into ~microseconds with zero page faults.
 """
+import ctypes
 import os
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
+
+try:
+    _LIBC = ctypes.CDLL(None, use_errno=True)
+    _MLOCK = _LIBC.mlock
+    _MLOCK.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    _MLOCK.restype = ctypes.c_int
+except Exception:
+    _LIBC = None
+    _MLOCK = None
+
+
+def _mlock_array(arr, what="engram"):
+    """Pin a RAM array with mlock so the kernel does not swap out hot runtime tables.
+    Opt-out with ATHENA_MLOCK_ENGRAM=0; harmless fallback if mlock fails or RLIMIT forbids it."""
+    if _MLOCK is None or arr is None or arr.size == 0:
+        return False
+    if os.environ.get("ATHENA_MLOCK_ENGRAM", "1") == "0":
+        return False
+    try:
+        addr = int(arr.ctypes.data)
+        size = int(arr.nbytes)
+        if _MLOCK(ctypes.c_void_p(addr), ctypes.c_size_t(size)) == 0:
+            print(f"[engram-scale] mlock {what} {size / 1e6:.0f} MB OK", flush=True)
+            return True
+        err = ctypes.get_errno()
+        reason = os.strerror(err) if _LIBC is not None else f"errno {err}"
+        print(f"[engram-scale] mlock {what} {size / 1e6:.0f} MB failed: {reason} (continuing unlocked)", flush=True)
+    except Exception as exc:
+        print(f"[engram-scale] mlock {what} failed: {exc} (continuing unlocked)", flush=True)
+    return False
 
 # packed byte -> four 2-bit codes (little-endian code order)
 _CODES2 = ((np.arange(256, dtype=np.uint16)[:, None] >> (2 * np.arange(4, dtype=np.uint16)[None, :])) & 3).astype(np.uint8)
@@ -62,6 +93,7 @@ class EngramScaleTable:
         self.packed = packed
         self.exc_ids = np.concatenate(exc_ids) if exc_ids else np.empty(0, dtype=np.uint32)
         self.exc_vals = np.concatenate(exc_vals, axis=0) if exc_vals else np.empty((0, 8), dtype=np.uint8)
+        _mlock_array(self.packed, "scales")
         if verbose:
             print(f"[engram-scale] {n} rows -> {packed.nbytes/1e6:.0f} MB packed, "
                   f"{self.exc_ids.size} exception rows ({self.exc_ids.size/n*100:.4f}%), table={table.tolist()}",
@@ -75,6 +107,7 @@ class EngramScaleTable:
         obj.packed = np.ascontiguousarray(packed, dtype=np.uint8)
         obj.exc_ids = np.ascontiguousarray(exc_ids, dtype=np.uint32)
         obj.exc_vals = np.ascontiguousarray(exc_vals, dtype=np.uint8).reshape(-1, 8)
+        _mlock_array(obj.packed, "scales")
         return obj
 
     def save_npz(self, path):

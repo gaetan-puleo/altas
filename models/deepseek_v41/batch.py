@@ -2096,6 +2096,7 @@ class DS41ServeAdapter:
             if use_ds:
                 if m.world > 1: m.link.send_cmd(CMD_CED_DSPARK_SEED)
                 m._seed_dspark_from_prefill()
+            m._release_prefill_scratch()
             self._unbind(sid)
             snap_pair, snap_toks = self.snapshot_slot(sid)
             turn_snap = (snap_toks, snap_pair)
