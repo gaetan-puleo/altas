@@ -334,6 +334,18 @@ class Gpu:
             shape = (shape,)
         dt = np.dtype(dtype)
         nbytes = int(np.prod(shape)) * dt.itemsize
+        trace_dir = os.environ.get("ATHENA_MEM_TRACE_DIR")
+        if trace_dir and nbytes >= (1 << 20):
+            try:
+                import sys as _sys
+                f = _sys._getframe(1)
+                while f is not None and os.path.basename(f.f_code.co_filename) == "athena_kfd.py":
+                    f = f.f_back
+                where = f"{os.path.basename(f.f_code.co_filename)}:{f.f_lineno} {f.f_code.co_name}" if f else "?"
+                with open(os.path.join(trace_dir, f"athena_mem_{os.getpid()}.log"), "a") as fh:
+                    fh.write(f"{nbytes} {where}\n")
+            except Exception:
+                pass
         va, _, _ = self._alloc_raw(max(nbytes, 64), kind)
         raw = (ctypes.c_ubyte * nbytes).from_address(va)
         arr = np.frombuffer(raw, dtype=dt).reshape(shape)

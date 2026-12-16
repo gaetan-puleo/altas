@@ -17,12 +17,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", required=True)
     ap.add_argument("--layers", default="", help="comma-separated layer ids (default: all engram layers)")
+    ap.add_argument("--out-dir", default="", help="cache output dir (default: <weights>/repack_v2)")
     a = ap.parse_args()
     cfg = json.load(open(os.path.join(a.weights, "config.json")))
     t = cfg.get("text_config", cfg)
     layers = [int(x) for x in a.layers.split(",") if x.strip()] or list(t["engram_layer_ids"])
     index = json.load(open(os.path.join(a.weights, "model.safetensors.index.json")))["weight_map"]
-    out_dir = os.path.join(a.weights, "repack_v2")
+    out_dir = a.out_dir or os.path.join(a.weights, "repack_v2")
     os.makedirs(out_dir, exist_ok=True)
     for L in layers:
         name = f"layers.{L}.engram.embed.scale"

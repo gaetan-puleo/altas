@@ -1876,12 +1876,17 @@ class DeepSeekV41:
         return True
 
     def _ensure_prefill_runner(self, n_tokens):
-        if self._pf_runner is None or self._pf_runner.batch_size < n_tokens:
-            if self._pf_runner is not None:
-                self._pf_runner.close()
-                self._pf_runner = None
-            bsz = max(2048, ((n_tokens + 1023) // 1024) * 1024)
-            self._pf_runner = PrefillRunner(self, batch_size=bsz, ubatch_size=1024)
+        """Size prefill scratch to the actual prompt bucket (multiple of 128, min 128) instead of
+        always allocating B=2048 (~2.6 GB GTT). Grows on demand and shrinks back to reclaim RAM."""
+        want = max(128, ((int(n_tokens) + 127) // 128) * 128)
+        cur = self._pf_runner
+        if cur is not None:
+            if cur.batch_size >= want and not (cur.batch_size >= 512 and cur.batch_size > max(want * 2, 512)):
+                return cur
+            cur.close()
+            self._pf_runner = None
+        ub = min(1024, want)
+        self._pf_runner = PrefillRunner(self, batch_size=want, ubatch_size=ub)
         return self._pf_runner
 
     def _seed_dspark_from_prefill(self):

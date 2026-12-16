@@ -55,6 +55,7 @@ def main():
     ap.add_argument("--owners-map", default=os.environ.get("ATHENA_OWNERS_MAP", "ds41-pop.f32"))
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--limit", type=int, default=0, help="debug: only first N owned experts")
+    ap.add_argument("--atomic", action="store_true", help="write .tmp and atomic replace (keeps previous store on failure)")
     a = ap.parse_args()
     os.environ["ATHENA_OWNERS_MAP"] = a.owners_map
 
@@ -106,6 +107,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     bin_p = os.path.join(out_dir, f"rank{a.rank}_experts.bin")
     idx_p = bin_p + ".idx.json"
+    write_bin_p = bin_p + ".tmp" if a.atomic else bin_p
 
     BUF_SZ = 20 << 20
     mmaps = []
@@ -127,7 +129,7 @@ def main():
     assert (sizes["w1.weight"], sizes["w1.scale"]) == (5898240, 368640), sizes
     assert weights_bytes % 4096 == 0 and slot_bytes == 18800640, (weights_bytes, slot_bytes)
 
-    out = open(bin_p, "wb", buffering=8 << 20)
+    out = open(write_bin_p, "wb", buffering=8 << 20)
     entries = []
     t0 = time.time()
     written = 0
@@ -181,7 +183,10 @@ def main():
     out.close()
     for fd in fds.values():
         os.close(fd)
-    with open(idx_p, "w", encoding="utf-8") as fh:
+    if a.atomic:
+        os.replace(write_bin_p, bin_p)
+    idx_tmp = idx_p + ".tmp" if a.atomic else idx_p
+    with open(idx_tmp, "w", encoding="utf-8") as fh:
         json.dump({
             "version": 2,
             "layout": "weights_first_compressed_scales",
@@ -194,6 +199,8 @@ def main():
             "order": "owners_popularity",
             "experts": entries,
         }, fh)
+    if a.atomic:
+        os.replace(idx_tmp, idx_p)
     print(f"[repack] done rank {a.rank}: {bin_p} ({written/1e9:.2f} GB, {(1-written/(len(my_keys)*slot_bytes))*100:.2f}% smaller) + {idx_p}", flush=True)
 
 
