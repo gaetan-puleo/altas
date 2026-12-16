@@ -129,6 +129,7 @@ class PackWriter:
         es = np.frombuffer(mm, dtype=np.uint8, count=nbytes, offset=abs_off).reshape(meta["shape"])
         t0 = time.time()
         tab = EngramScaleTable(es, verbose=verbose)
+        self._align(2 << 20)
         packed_off = self._align(4096)
         self.out.write(memoryview(tab.packed))
         exc_ids_off = self._align(4096)
@@ -177,6 +178,7 @@ class PackWriter:
         total_written = 0
         total_records = 0
         for rank in (0, 1):
+            self._align(2 << 20)
             my_keys = []
             for flat in order:
                 L, eid = divmod(flat, n_routed)
@@ -329,28 +331,44 @@ def main():
     print(f"[pack] source={weights} output={out_file} free={free/1e9:.0f} GB", flush=True)
     writer = PackWriter(out_file, weights)
     t0 = time.time()
-    # 1. Copy all normal tensors (skip main experts and raw engram scales)
-    keep = []
+    # Read-optimized physical section order:
+    #   1) dense/BF16/MTP tensors (small, read at boot)
+    #   2) expert stores rank 0 then rank 1, each sorted by popularity (hot prefix sequential)
+    #   3) engram weight tables (contiguous 256-byte rows)
+    #   4) engram packed 2-bit scales
+    groups = {"dense": [], "engram": []}
     for name in wmap:
         if MAIN_EXP_RE.match(name) or ENGRAM_SCALE_RE.match(name):
             continue
         f, off, nb, meta = writer.src_meta(name)
-        keep.append((f, off, name))
-    keep.sort(key=lambda x: (x[0], x[1]))
-    print(f"[pack] copying {len(keep)} tensors ({sum(writer.src_meta(n)[2] for _,_,n in keep)/1e9:.2f} GB) ...", flush=True)
-    total_before = sum(writer.src_meta(n)[2] for _, _, n in keep)
+        groups["engram" if "engram" in name else "dense"].append((f, off, name, nb))
+    for g in groups.values():
+        g.sort(key=lambda x: (x[0], x[1]))
+    keep = groups["dense"] + groups["engram"]
+    print(f"[pack] copying {len(keep)} tensors ({sum(x[3] for x in keep)/1e9:.2f} GB): "
+          f"dense/mtp={sum(x[3] for x in groups['dense'])/1e9:.2f} GB, engram={sum(x[3] for x in groups['engram'])/1e9:.2f} GB",
+          flush=True)
     done_b = 0
-    last = time.time()
-    for i, (f, off, name) in enumerate(keep):
-        writer.copy_tensor(name)
-        done_b += writer.src_meta(name)[2]
-        if (i + 1) % 200 == 0 or i + 1 == len(keep):
-            print(f"[pack] tensors {i+1}/{len(keep)} {done_b/1e9:.1f}/{total_before/1e9:.1f} GB", flush=True)
-    # 2. Engram packed scales
+
+    def copy_group(grp, label, align_before=False):
+        nonlocal done_b
+        if align_before:
+            writer._align(2 << 20)
+        for i, (f, off, name, nb) in enumerate(grp):
+            writer.copy_tensor(name)
+            done_b += nb
+            if (i + 1) % 200 == 0 or i + 1 == len(grp):
+                print(f"[pack] {label} {i+1}/{len(grp)} (total {done_b/1e9:.1f} GB)", flush=True)
+
+    # 1) dense / BF16 / MTP
+    copy_group(groups["dense"], "dense")
+    # 2) both-rank compressed expert stores (rank0 then rank1, popularity order)
+    writer.write_experts(n_layers, n_routed, a.owners_map)
+    # 3) engram weight tables (2 MiB aligned)
+    copy_group(groups["engram"], "engram", align_before=True)
+    # 4) engram packed scales (2 MiB aligned per layer)
     for L in engram_layers:
         writer.write_engram_scales(L, f"layers.{L}.engram.embed.scale")
-    # 3. Both-rank compressed expert stores
-    writer.write_experts(n_layers, n_routed, a.owners_map)
     meta = {
         "source_checkpoint": weights,
         "owners_map": a.owners_map,
