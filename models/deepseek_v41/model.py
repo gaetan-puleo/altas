@@ -71,6 +71,7 @@ from athena_dist import (
 from tokenizer import Tokenizer
 from chat import format_chat, parse_assistant_output, StreamSplitter
 from engram import EngramHasher
+from engram_cache import EngramScaleTable, EngramWeightTable
 from ssd_opt import (
     load_owners_asym, ExpertPredictor, SlotLookup, DraftGate,
     auto_preload_gb, LOOKUP_ENABLED, LOOKUP_MAX_K,
@@ -253,6 +254,50 @@ class DeepSeekV41:
         mm, _, base = self.shards[fname]
         lo, hi = h["data_offsets"]
         return np.frombuffer(mm, dtype=np.uint8, count=hi - lo, offset=base + lo), tuple(h["shape"]), h["dtype"]
+
+    def _engram_weight_table(self, name):
+        """Read-optimized Engram FP8 weight table via parallel scatter-gather pread (no 98 GB mmap)."""
+        fname = self.index[name]
+        h = self.header(fname)[name]
+        lo, hi = h["data_offsets"]
+        path = os.path.join(self.path, fname)
+        with open(path, "rb") as fp:
+            hl = struct.unpack("<Q", fp.read(8))[0]
+        workers = int(os.environ.get("ATHENA_ENGRAM_WORKERS", "24"))
+        tab = EngramWeightTable(path, 8 + hl + lo, h["shape"], workers=workers)
+        print(f"[rank {self.rank}] engram weight table {name}: {tab.n_rows} rows x {tab.row_bytes} B, "
+              f"parallel pread workers={workers}", file=sys.stderr, flush=True)
+        return tab
+
+    def _engram_scale_table(self, L, name):
+        """Lossless 2-bit in-RAM packed Engram E8M0 scales (cache npz in repack_v2/, built on the fly if absent)."""
+        fname = self.index[name]
+        h = self.header(fname)[name]
+        n_rows = int(h["shape"][0])
+        cache_p = os.path.join(self.path, "repack_v2", f"engram_scales_l{L}.npz")
+        if os.path.isfile(cache_p):
+            try:
+                t0 = time.monotonic()
+                tab = EngramScaleTable.load_npz(cache_p, n_rows)
+                print(f"[rank {self.rank}] engram packed scales L{L}: loaded {tab.packed.nbytes/1e6:.0f} MB RAM "
+                      f"({tab.exc_ids.size} exc) in {(time.monotonic()-t0)*1e3:.0f} ms",
+                      file=sys.stderr, flush=True)
+                return tab
+            except Exception as e:
+                print(f"[rank {self.rank}] engram scale cache {cache_p} ignored: {e}", file=sys.stderr, flush=True)
+        es, ssh, _ = self.tensor(name)
+        t0 = time.monotonic()
+        tab = EngramScaleTable(es.reshape(ssh), verbose=True)
+        print(f"[rank {self.rank}] engram packed scales L{L}: built {tab.packed.nbytes/1e6:.0f} MB RAM "
+              f"({tab.exc_ids.size} exc) in {time.monotonic()-t0:.1f}s",
+              file=sys.stderr, flush=True)
+        try:
+            os.makedirs(os.path.dirname(cache_p), exist_ok=True)
+            tab.save_npz(cache_p)
+            print(f"[rank {self.rank}] saved engram scale cache {cache_p}", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[rank {self.rank}] could not save engram scale cache: {e}", file=sys.stderr, flush=True)
+        return tab
 
     def _pread_tensor_into(self, name, dst_u8):
         """Read tensor directly from NVMe via os.pread + POSIX_FADV_DONTNEED (zero page-cache pollution!)."""
@@ -456,10 +501,8 @@ class DeepSeekV41:
                 d["eng_idx"] = hp["engram_layers"].index(L)
                 d["eng_wkv"] = self._to_gpu_fp8s(f"{p}.engram.wkv", row_slice=slice(self.eng_start, self.eng_start + self.local_eng))
                 d["eng_qk"] = self._to_cpu_f32(f"{p}.engram.q_weight") * self._to_cpu_f32(f"{p}.engram.k_weight")
-                ew, esh, _ = self.tensor(f"{p}.engram.embed.weight")
-                es, ssh, _ = self.tensor(f"{p}.engram.embed.scale")
-                d["eng_ew"] = ew.reshape(esh)
-                d["eng_es"] = es.reshape(ssh)
+                d["eng_ew"] = self._engram_weight_table(f"{p}.engram.embed.weight")
+                d["eng_es"] = self._engram_scale_table(L, f"{p}.engram.embed.scale")
             self.layers.append(d)
 
         # Reusable GPU scratch buffers (ALL in GTT MEM_CACHED)
