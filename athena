@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""athena — minimalist pure-Python CLI for /dev/kfd + per-model gfx1151 assembly kernels.
+
+  athena build [model]              assemble core + model(s) .hsaco kernels
+  athena check [model]              build if needed and run core + model(s) GPU tests
+  athena check --two-machines [--transport tcp|usb4]   also run 2-machine link tests
+  athena bench [model] [args...]    benchmark a model's assembly kernels on GPU
+  athena serve <model> [--port N]   start the HTTP API server (/health, /v1/models, /v1/completions)
+  athena models                     list isolated models under models/
+  athena kernels [model]            list compiled kernels (core or a model)
+  athena clean                      remove build/
+  athena doctor                     check /dev/kfd, assembler, and build artifacts
+"""
+import fcntl, os, re, shutil, subprocess, sys
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+BUILD = os.path.join(ROOT, "build")
+MODELS_DIR = os.path.join(ROOT, "models")
+PY = os.path.join(ROOT, ".venv", "bin", "python")
+GPUAS = os.environ.get("GPUAS", "/opt/rocm/llvm/bin/clang")
+GPUAFLAGS = ["-target", "amdgcn-amd-amdhsa", "-mcpu=gfx1151", "-nostdlib"]
+
+
+def list_models():
+    if not os.path.isdir(MODELS_DIR):
+        return []
+    return sorted(
+        d for d in os.listdir(MODELS_DIR)
+        if os.path.isfile(os.path.join(MODELS_DIR, d, "kernels.py"))
+    )
+
+
+def _stale(target, deps):
+    if not os.path.exists(target):
+        return True
+    t = os.path.getmtime(target)
+    return any(os.path.getmtime(d) > t for d in deps)
+
+
+def _run(cmd):
+    print(" ", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True, cwd=ROOT)
+
+
+def _build_asm(gen_script, out_dir, name, kt_name, kt_sym, check_scratch=False):
+    os.makedirs(out_dir, exist_ok=True)
+    asm_py = os.path.join(ROOT, "kernels", "asm.py")
+    kt_py = os.path.join(ROOT, "tools", "kernel-table.py")
+    src_s = os.path.join(out_dir, f"{name}.s")
+    src_h = os.path.join(out_dir, f"{name}.h")
+    hsaco = os.path.join(out_dir, f"{name}.hsaco")
+    kt_h = os.path.join(out_dir, kt_name)
+
+    deps = [asm_py] + [os.path.join(os.path.dirname(gen_script), f) for f in os.listdir(os.path.dirname(gen_script)) if f.endswith('.py')]
+    if _stale(src_s, deps) or _stale(src_h, deps):
+        _run([sys.executable, gen_script, src_s, src_h])
+    if check_scratch and re.search(r"private_segment_fixed_size [1-9]", open(src_s).read()):
+        for p in (src_s, src_h, hsaco):
+            try: os.remove(p)
+            except OSError: pass
+        sys.exit(f"athena: scratch memory refused in {src_s}")
+    if _stale(hsaco, [src_s]):
+        _run([GPUAS, *GPUAFLAGS, src_s, "-o", hsaco])
+    if _stale(kt_h, [hsaco, kt_py]):
+        _run([sys.executable, kt_py, hsaco, kt_h, kt_sym])
+
+
+def cmd_build(argv):
+    _build_asm(os.path.join(ROOT, "kernels", "smoke_asm.py"), BUILD, "smoke", "kt-smoke.h", "kt_smoke")
+    targets = argv if argv else list_models()
+    for m in targets:
+        kpy = os.path.join(MODELS_DIR, m, "kernels.py")
+        if not os.path.isfile(kpy):
+            sys.exit(f"unknown model: {m} (available: {', '.join(list_models())})")
+        _build_asm(kpy, os.path.join(BUILD, "models", m), "kernels", "kt.h", f"kt_{m}", check_scratch=True)
+    return 0
+
+
+def cmd_check(argv):
+    two = "--two-machines" in argv
+    transport = None
+    rest = []
+    it = iter(argv)
+    for a in it:
+        if a == "--two-machines":
+            continue
+        if a == "--transport":
+            transport = next(it, None)
+            if not transport or transport.startswith("-"):
+                sys.exit("athena check: --transport requires a value (tcp|usb4)")
+            continue
+        if a.startswith("--transport="):
+            transport = a.split("=", 1)[1]
+            continue
+        rest.append(a)
+    argv = rest
+    cmd_build(argv)
+    targets = argv if argv else list_models()
+    lock_path = os.environ.get("ATHENA_LOCK", os.path.expanduser("~/gpu.lock"))
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if not argv:
+            r = subprocess.run([PY, os.path.join(ROOT, "tests", "test_athena.py")], cwd=ROOT)
+            if r.returncode != 0:
+                return r.returncode
+        for m in targets:
+            tpy = os.path.join(MODELS_DIR, m, "test.py")
+            if os.path.isfile(tpy):
+                r = subprocess.run([PY, tpy], cwd=ROOT)
+                if r.returncode != 0:
+                    return r.returncode
+    if two:
+        dcmd = [PY, os.path.join(ROOT, "tests", "test_dist.py")]
+        if transport:
+            dcmd += ["--transport", transport]
+        r = subprocess.run(dcmd, cwd=ROOT)
+        if r.returncode != 0:
+            return r.returncode
+    print("\nALL OK")
+    return 0
+
+
+def cmd_bench(argv):
+    models = list_models()
+    if argv and argv[0] in models:
+        m, rest = argv[0], argv[1:]
+    elif len(models) == 1 and (not argv or argv[0].startswith("-")):
+        m, rest = models[0], argv
+    else:
+        sys.exit(f"usage: athena bench <model> [options]   available: {', '.join(models)}")
+    cmd_build([m])
+    os.execv(PY, [PY, os.path.join(MODELS_DIR, m, "model.py"), "--bench", *rest])
+
+
+def cmd_serve(argv):
+    models = list_models()
+    if argv and argv[0] in models:
+        m, rest = argv[0], argv[1:]
+    elif len(models) == 1 and (not argv or argv[0].startswith("-")):
+        m, rest = models[0], argv
+    else:
+        sys.exit(f"usage: athena serve <model> [--port 8080]   available: {', '.join(models)}")
+    cmd_build([m])
+    os.execv(PY, [PY, os.path.join(ROOT, "server.py"), m, *rest])
+
+
+def cmd_models(_argv):
+    for m in list_models():
+        print(m)
+    return 0
+
+
+def cmd_clean(_argv):
+    shutil.rmtree(BUILD, ignore_errors=True)
+    return 0
+
+
+def cmd_kernels(argv):
+    models = list_models()
+    if argv:
+        if argv[0] not in models:
+            sys.exit(f"unknown model: {argv[0]} (available: {', '.join(models)})")
+        m = argv[0]
+        hsaco = os.path.join(BUILD, "models", m, "kernels.hsaco")
+        table = os.path.join(BUILD, "models", m, "kt.h")
+    else:
+        hsaco = os.path.join(BUILD, "smoke.hsaco")
+        table = os.path.join(BUILD, "kt-smoke.h")
+    if not os.path.exists(hsaco):
+        sys.exit(f"missing {hsaco}: run `athena build`")
+    code = (
+        f"import sys; sys.path.insert(0, {ROOT!r}); "
+        f"from athena_kfd import Gpu; "
+        f"g = Gpu(hsaco={hsaco!r}, table={table!r}, lock=False); "
+        f"print('\\\\n'.join(sorted(g.kt))); "
+        f"print(f'\\\\n{{len(g.kt)}} kernels ({{len(g.missing())}} missing)', file=sys.stderr); "
+        f"g.release()"
+    )
+    return subprocess.run([PY, "-c", code]).returncode
+
+
+def cmd_doctor(_argv):
+    checks = [
+        ("/dev/kfd present", os.path.exists("/dev/kfd")),
+        ("clang assembler", os.access(GPUAS, os.X_OK)),
+        ("python venv", os.access(PY, os.X_OK)),
+        ("core smoke.hsaco", os.path.exists(os.path.join(BUILD, "smoke.hsaco"))),
+    ]
+    for m in list_models():
+        checks.append((f"model {m} kernels.hsaco", os.path.exists(os.path.join(BUILD, "models", m, "kernels.hsaco"))))
+    bad = 0
+    for name, ok in checks:
+        bad += 0 if ok else 1
+        print(f"  {'ok  ' if ok else 'FAIL'}  {name}")
+    return 1 if bad else 0
+
+
+def main():
+    cmds = {
+        "build": cmd_build, "check": cmd_check, "bench": cmd_bench, "serve": cmd_serve,
+        "models": cmd_models, "clean": cmd_clean, "kernels": cmd_kernels, "doctor": cmd_doctor,
+    }
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    fn = cmds.get(sys.argv[1])
+    if not fn:
+        sys.exit(f"unknown command: {sys.argv[1]} (try `athena -h`)")
+    return fn(sys.argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
