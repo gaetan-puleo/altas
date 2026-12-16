@@ -131,7 +131,8 @@ def _copy_support_files(weights_dir, runtime_dir, extra_exclude=()):
 
 
 def split_container(container, out_dir, ranks, rank_pattern="experts_rank{rank}.bin",
-                    common_name="common.athena", runtime_dir="", weights_dir="", verbose=True):
+                    common_name="common.athena", runtime_dir="", weights_dir="", verbose=True,
+                    skip_common=False):
     container = os.path.abspath(container)
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -151,53 +152,59 @@ def split_container(container, out_dir, ranks, rank_pattern="experts_rank{rank}.
 
     # 1) common.athena: all dense/BF16/MTP/Engram tensors, then packed Engram scales
     common_path = os.path.join(out_dir, common_name)
-    cw = _Writer(common_path)
-    new_tensors = {}
-    tnames = sorted(hdr["tensors"], key=lambda n: int(hdr["tensors"][n]["data_offsets"][0]))
-    n_total = len(tnames)
-    copied = 0
-    for i, n in enumerate(tnames):
-        meta = hdr["tensors"][n]
-        lo, hi = meta["data_offsets"]
-        nb = int(hi) - int(lo)
-        start = cw.align(4096)
-        cw.copy_from(src_fd, int(lo), nb)
-        new_tensors[n] = {"dtype": meta["dtype"], "shape": meta["shape"],
-                          "data_offsets": [start, start + nb]}
-        copied += nb
-        if verbose and ((i + 1) % 400 == 0 or i + 1 == n_total):
-            dt = max(time.time() - t_start, 1e-6)
-            print(f"[split] common tensors {i+1}/{n_total} ({copied/1e9:.1f} GB, {copied/1e6/dt:.0f} MB/s)", flush=True)
-    new_scales = {}
-    for L in sorted(int(x) for x in hdr["engram_scales"]):
-        old = hdr["engram_scales"][str(L)]
-        new = dict(old)
-        for field, nbytes in _scale_parts(old):
-            off = cw.align(4096)
-            if nbytes:
-                cw.copy_from(src_fd, int(old[field]), nbytes)
-            new[field] = off
-        new_scales[str(L)] = new
-    rank_files = {str(r): rank_pattern.format(rank=int(r)) for r in sorted(set(ranks) | {0, 1})}
-    rank_counts = {str(r): len(exp["ranks"][str(r)]) for r in sorted(set(ranks) | {0, 1})}
-    common_hdr = dict(hdr)
-    common_hdr["tensors"] = new_tensors
-    common_hdr["engram_scales"] = new_scales
-    common_hdr["experts"] = {
-        "mode": "split",
-        "version": 2,
-        "layout": exp["layout"],
-        "weights_bytes": wb,
-        "slot_bytes": sb,
-        "record_align": rec_align,
-        "owners_map": exp.get("owners_map"),
-        "rank_file_pattern": rank_pattern,
-        "rank_files": rank_files,
-        "rank_counts": rank_counts,
-    }
-    csize = cw.finalize(common_hdr)
-    print(f"[split] wrote {common_path} ({csize/1e9:.2f} GB, {len(new_tensors)} tensors, "
-          f"{len(new_scales)} scale tables)", flush=True)
+    if skip_common:
+        if not os.path.isfile(common_path):
+            raise SystemExit(f"--skip-common: missing existing {common_path}")
+        print(f"[split] skipping common write; reusing {common_path} "
+              f"({os.path.getsize(common_path)/1e9:.2f} GB)", flush=True)
+    else:
+        cw = _Writer(common_path)
+        new_tensors = {}
+        tnames = sorted(hdr["tensors"], key=lambda n: int(hdr["tensors"][n]["data_offsets"][0]))
+        n_total = len(tnames)
+        copied = 0
+        for i, n in enumerate(tnames):
+            meta = hdr["tensors"][n]
+            lo, hi = meta["data_offsets"]
+            nb = int(hi) - int(lo)
+            start = cw.align(4096)
+            cw.copy_from(src_fd, int(lo), nb)
+            new_tensors[n] = {"dtype": meta["dtype"], "shape": meta["shape"],
+                              "data_offsets": [start, start + nb]}
+            copied += nb
+            if verbose and ((i + 1) % 400 == 0 or i + 1 == n_total):
+                dt = max(time.time() - t_start, 1e-6)
+                print(f"[split] common tensors {i+1}/{n_total} ({copied/1e9:.1f} GB, {copied/1e6/dt:.0f} MB/s)", flush=True)
+        new_scales = {}
+        for L in sorted(int(x) for x in hdr["engram_scales"]):
+            old = hdr["engram_scales"][str(L)]
+            new = dict(old)
+            for field, nbytes in _scale_parts(old):
+                off = cw.align(4096)
+                if nbytes:
+                    cw.copy_from(src_fd, int(old[field]), nbytes)
+                new[field] = off
+            new_scales[str(L)] = new
+        rank_files = {str(r): rank_pattern.format(rank=int(r)) for r in sorted(set(ranks) | {0, 1})}
+        rank_counts = {str(r): len(exp["ranks"][str(r)]) for r in sorted(set(ranks) | {0, 1})}
+        common_hdr = dict(hdr)
+        common_hdr["tensors"] = new_tensors
+        common_hdr["engram_scales"] = new_scales
+        common_hdr["experts"] = {
+            "mode": "split",
+            "version": 2,
+            "layout": exp["layout"],
+            "weights_bytes": wb,
+            "slot_bytes": sb,
+            "record_align": rec_align,
+            "owners_map": exp.get("owners_map"),
+            "rank_file_pattern": rank_pattern,
+            "rank_files": rank_files,
+            "rank_counts": rank_counts,
+        }
+        csize = cw.finalize(common_hdr)
+        print(f"[split] wrote {common_path} ({csize/1e9:.2f} GB, {len(new_tensors)} tensors, "
+              f"{len(new_scales)} scale tables)", flush=True)
 
     # 2) per-rank expert stores
     produced = []
@@ -277,6 +284,7 @@ def main():
     ap.add_argument("--common-name", default="common.athena")
     ap.add_argument("--runtime-dir", default="", help="optional ready-to-run dir with symlinks + support files")
     ap.add_argument("--weights", default="", help="original weights dir providing config/tokenizer/pop maps (for --runtime-dir)")
+    ap.add_argument("--skip-common", action="store_true", help="reuse existing common.athena in --out-dir; append/update only rank file(s)")
     a = ap.parse_args()
     ranks = [int(x) for x in a.ranks.split(",") if x.strip() != ""]
     for r in ranks:
@@ -285,7 +293,7 @@ def main():
     if not ranks:
         ap.error("--ranks must not be empty")
     split_container(a.container, a.out_dir, ranks, a.rank_pattern, a.common_name,
-                    a.runtime_dir, a.weights)
+                    a.runtime_dir, a.weights, skip_common=a.skip_common)
 
 
 if __name__ == "__main__":
