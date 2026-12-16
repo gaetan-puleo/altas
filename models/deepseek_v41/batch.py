@@ -2244,9 +2244,21 @@ class DS41ServeAdapter:
         drafts = drafts[:k_use]; confs = confs[:k_use]
 
         pos0 = m.pos; _m0 = m.exp_misses; s1 = time.perf_counter()
+        full_lg = (req.temperature > 0.0 or req.presence_penalty != 0.0)
+        rng = self._rngs.get(req.req_id)
         if not drafts:
-            if m.world > 1: m.link.send_cmd(CMD_STEP, "<i", nxt)
-            pred = m.greedy_token(m.step(nxt))
+            if full_lg:
+                if m.world > 1:
+                    m.send_step_full(nxt, presence_penalty=req.presence_penalty, seen_tokens=req.seen_set)
+                lg = m.step(nxt, full_logits=True)
+                pred = m.sample_token(
+                    lg, temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
+                    presence_penalty=req.presence_penalty, seen_tokens=req.seen_set, rng=rng,
+                    force_exchange=True,
+                )
+            else:
+                if m.world > 1: m.link.send_cmd(CMD_STEP, "<i", nxt)
+                pred = m.greedy_token(m.step(nxt))
             pilot.observe_step((time.perf_counter() - s1) * 1e3, had_miss=(m.exp_misses > _m0))
             if m.world > 1: m.link.send_cmd(CMD_DSPARK_FEED, "<iii", 0, 0, pos0)
             m.dspark.feed_main(m.cap_h1[0], m.cap_h1[1], m.cap_h1[2], pos0)
@@ -2254,13 +2266,24 @@ class DS41ServeAdapter:
             return [nxt], pred
 
         seq = [nxt] + drafts; K = len(seq)
-        if m.world > 1: m.link.send_cmd(CMD_STEP_MULTI, f"<{K}i", *seq)
-        preds = vf.verify(seq)
-        ver_ms = (time.perf_counter() - s1) * 1e3
-        acc = 0
-        for pi in range(len(drafts)):
-            if preds[pi] == drafts[pi]: acc += 1
-            else: break
+        if full_lg:
+            if m.world > 1:
+                m.send_step_multi_full(seq, presence_penalty=req.presence_penalty, seen_tokens=req.seen_set)
+            lg_k = vf.verify(seq, full_logits=True)
+            ver_ms = (time.perf_counter() - s1) * 1e3
+            acc, nxt_pred = m.verify_sample_speculative(
+                lg_k, drafts, temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
+                presence_penalty=req.presence_penalty, seen_tokens=req.seen_set, rng=rng,
+            )
+        else:
+            if m.world > 1: m.link.send_cmd(CMD_STEP_MULTI, f"<{K}i", *seq)
+            preds = vf.verify(seq)
+            ver_ms = (time.perf_counter() - s1) * 1e3
+            acc = 0
+            for pi in range(len(drafts)):
+                if preds[pi] == drafts[pi]: acc += 1
+                else: break
+            nxt_pred = preds[acc]
         sl._gate.update(src, len(drafts), acc + 1)
         if not take_lk:
             pilot.observe_verify(K, ver_ms, confs, acc, had_miss=(m.exp_misses > _m0))
@@ -2276,7 +2299,7 @@ class DS41ServeAdapter:
         vf.commit(new_pos)
         if m.world > 1: m.link.send_cmd(CMD_REWIND, "<i", new_pos)
         m._kv_tokens.extend(em_kv)
-        return em_kv, preds[acc]
+        return em_kv, nxt_pred
 
     def step_batch(self, slot_ids, token_ids, reqs):
         """Step B (1..max_batch) simultaneous independent conversations in ONE shared-weight GPU pass!"""

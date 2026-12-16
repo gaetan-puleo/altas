@@ -221,25 +221,29 @@ class VerifyRunner:
 
             layer_grs.append((gr1, gr2, gr3_gate, gr3_sh, gr4))
 
-        # Head Graph: HC_pre + final_norm + k_bf16_gemv_tK(head_w) -> ALL K tokens in ~3.0 ms!
-        g.graph_begin()
-        g.launch("k_hc_batch_pre", ((dim + 255) // 256, K, 1), (256, 1, 1), [self.h0, self.pre0, self.x, dim])
-        g.barrier()
-        g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.x, m.final_norm, self.xn, dim, eps_bits])
-        g.barrier()
-        rpw = 2 if K >= 3 else 1
-        g.launch(f"k_head_i6_s1_t{K}", ((m.local_vocab + 4 * rpw - 1) // (4 * rpw), 1, 1), (128, 1, 1),
-                 [m.head_i6, m.head_sc6, self.xn, self.head_ap, m.local_vocab, dim])
-        g.barrier()
-        g.launch("k_head_thr", (K, 1, 1), (256, 1, 1),
-                 [self.head_ap, m.head_bd6, self.xn, self.head_thr, m.local_vocab, dim, 0])
-        g.barrier()
-        g.launch("k_head_i6_s2", ((m.local_vocab + 3) // 4, K, 1), (128, 1, 1),
-                 [m.head_w, self.xn, self.head_ap, m.head_bd6, self.head_thr, self.logits, m.local_vocab, dim])
-        gr_head = g.graph_end()
+        # Head Graph (greedy delta=0) + Full-Logits Head Graph (sampling delta=14.0 -> 99.9999% softmax mass!)
+        def _rec_head(delta_bits):
+            g.graph_begin()
+            g.launch("k_hc_batch_pre", ((dim + 255) // 256, K, 1), (256, 1, 1), [self.h0, self.pre0, self.x, dim])
+            g.barrier()
+            g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.x, m.final_norm, self.xn, dim, eps_bits])
+            g.barrier()
+            rpw = 2 if K >= 3 else 1
+            g.launch(f"k_head_i6_s1_t{K}", ((m.local_vocab + 4 * rpw - 1) // (4 * rpw), 1, 1), (128, 1, 1),
+                     [m.head_i6, m.head_sc6, self.xn, self.head_ap, m.local_vocab, dim])
+            g.barrier()
+            g.launch("k_head_thr", (K, 1, 1), (256, 1, 1),
+                     [self.head_ap, m.head_bd6, self.xn, self.head_thr, m.local_vocab, dim, delta_bits])
+            g.barrier()
+            g.launch("k_head_i6_s2", ((m.local_vocab + 3) // 4, K, 1), (128, 1, 1),
+                     [m.head_w, self.xn, self.head_ap, m.head_bd6, self.head_thr, self.logits, m.local_vocab, dim])
+            return g.graph_end()
 
-        self._graphs[K] = (layer_grs, gr_head)
-        return layer_grs, gr_head
+        gr_head = _rec_head(0)
+        gr_head_full = _rec_head(_fbits(14.0))
+
+        self._graphs[K] = (layer_grs, gr_head, gr_head_full)
+        return layer_grs, gr_head, gr_head_full
 
     def _assign_distinct_balanced(self, L, all_eids_sorted):
         """Deterministic 54%/46% expert ownership respecting disjoint `hot_owner[L]` (zero cross-batch SSD thrashing!).
@@ -269,7 +273,7 @@ class VerifyRunner:
         for e in free1: who[e] = 1
         return who
 
-    def verify(self, token_ids, profile=False):
+    def verify(self, token_ids, profile=False, full_logits=False):
         """Verify K (2..6) tokens in ONE saturated PM4-Graph shared-weight pass.
         Stages speculative KVs into win_kv[win : win + K] so every token sees the EXACT 128-key
         causal sliding window (0 future-token leaks, 0 lost keys). Call commit(new_pos) afterwards."""
@@ -284,7 +288,7 @@ class VerifyRunner:
         split_at = win + self.win_ext
         lim_bits = _fbits(hp["swiglu_limit"])
         attn_scale = _fbits(hd ** -0.5)
-        layer_grs, gr_head = self._build_graphs(K)
+        layer_grs, gr_head, gr_head_full = self._build_graphs(K)
         nb_ar = K * dim * 2
         tx_ar = self._tx_mv[:nb_ar]; rx_ar = self._rx_mv[:nb_ar]
         fast_ctx = (pos0 + K <= hp["index_topk"])
@@ -590,18 +594,21 @@ class VerifyRunner:
             g.graph_launch(gr4)
             g.barrier()
 
-        # 4. Head PM4 Graph (ALL K tokens in ~3.0 ms!)
+        # 4. Head PM4 Graph (ALL K tokens in ~1.5-3.0 ms!)
         t0 = time.perf_counter()
-        g.graph_launch(gr_head)
+        g.graph_launch(gr_head_full if full_logits else gr_head)
         g.finish()
-        preds = m.greedy_tokens_batch(self.logits, K)
+        if full_logits:
+            out_res = self.logits[:K]
+        else:
+            out_res = m.greedy_tokens_batch(self.logits, K)
         T["head"] += time.perf_counter() - t0
 
         self._last_verify = (pos0, K, st_bak, st_snaps)
         if profile:
             tot = sum(T.values())
             print(f"  verify(K={K}) profile:", " | ".join(f"{k}={v*1e3:.1f}ms" for k, v in sorted(T.items(), key=lambda x: -x[1])), f"| sum={tot*1e3:.1f}ms", flush=True)
-        return preds
+        return out_res
 
     def commit(self, new_pos):
         """Commit accepted staged win_kv rows [0..n_acc-1] into ring buffer and restore ratio=2 compressor state."""

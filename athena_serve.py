@@ -446,8 +446,6 @@ class ContinuousScheduler:
                     can_spec = (
                         self.use_speculative
                         and hasattr(self.adapter, "step_speculative")
-                        and req.temperature <= 0.0
-                        and req.presence_penalty == 0.0
                         and not req.stop_strs
                         and (len(req.prompt_ids) + len(req.gen_ids)) < max_seq - max_step_toks - 2
                     )

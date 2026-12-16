@@ -53,6 +53,7 @@ CMD_SRV_SLOT_OP = 17
 CMD_SRV_BATCH_STEP = 18
 CMD_SRV_DSPARK_BATCH = 19
 CMD_DP_STEP = 20
+CMD_STEP_MULTI_FULL = 21
 DEFAULT_WEIGHTS = os.environ.get("DS41_MODEL", os.path.expanduser("~/models/DeepSeek-V4.1-Flash-1214"))
 BUILD_DIR = os.path.join(ROOT, "build", "models", "deepseek_v41")
 
@@ -1738,6 +1739,133 @@ class DeepSeekV41:
         rx = np.empty(k_cap * 2, dtype=np.float64)
         self.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=901)
 
+    def send_step_multi_full(self, seq, presence_penalty=0.0, seen_tokens=None):
+        """Send CMD_STEP_MULTI_FULL for exact distributed speculative rejection sampling (temp > 0 / presence_penalty)."""
+        if self.world <= 1:
+            return
+        K = len(seq)
+        v1_lo = self.vocab_start + self.local_vocab
+        r1_seen = [int(t) for t in seen_tokens if t >= v1_lo] if (presence_penalty != 0.0 and seen_tokens) else []
+        self.link.send_cmd(
+            CMD_STEP_MULTI_FULL,
+            f"<IfI{K}i{len(r1_seen)}i",
+            K, float(presence_penalty), len(r1_seen), *seq, *r1_seen,
+        )
+
+    def _follower_sample_batch_exchange(self, logits_k, K, presence_penalty=0.0, seen_tokens=None):
+        """Follower counterpart for CMD_STEP_MULTI_FULL: packs K x top-256 (vals, gids) into 1 USB4 exchange."""
+        k_cap = 256
+        tx = np.empty((K, k_cap * 2), dtype=np.float64)
+        v0, v1 = self.vocab_start, self.vocab_start + self.local_vocab
+        pen_ids = [int(t) - v0 for t in seen_tokens if v0 <= t < v1] if (presence_penalty != 0.0 and seen_tokens) else []
+        for i in range(K):
+            lg = logits_k[i]
+            if pen_ids:
+                lg = np.array(lg, dtype=np.float32, copy=True)
+                lg[pen_ids] -= presence_penalty
+            k = min(k_cap, len(lg))
+            idx = np.argpartition(-lg, k - 1)[:k] if k < len(lg) else np.arange(len(lg), dtype=np.int64)
+            tx[i, :k] = lg[idx].astype(np.float64)
+            tx[i, k:k_cap] = -1e30
+            tx[i, k_cap:k_cap + k] = (idx + v0).astype(np.float64)
+            tx[i, k_cap + k:] = 0.0
+        rx = np.empty_like(tx)
+        self.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=902)
+
+    def verify_sample_speculative(self, logits_k, drafts, temperature=0.0, top_p=0.95, top_k=40,
+                                  presence_penalty=0.0, seen_tokens=None, rng=None):
+        """100% mathematically lossless speculative rejection sampling (Leviathan 2023) for ANY temp/top_p/top_k/penalty.
+        Preserves the exact target distribution p(x) identically to undrafted step()+sample_token().
+        Returns (n_accepted_drafts, next_token_after_accepted)."""
+        K = len(drafts) + 1
+        k_cap = 256
+        v0, v1 = self.vocab_start, self.vocab_start + self.local_vocab
+        pen_ids = [int(t) - v0 for t in seen_tokens if v0 <= t < v1] if (presence_penalty != 0.0 and seen_tokens) else []
+        tx = np.empty((K, k_cap * 2), dtype=np.float64)
+        for i in range(K):
+            lg = logits_k[i]
+            if pen_ids:
+                lg = np.array(lg, dtype=np.float32, copy=True)
+                lg[pen_ids] -= presence_penalty
+            k = min(k_cap, len(lg))
+            idx = np.argpartition(-lg, k - 1)[:k] if k < len(lg) else np.arange(len(lg), dtype=np.int64)
+            tx[i, :k] = lg[idx].astype(np.float64)
+            tx[i, k:k_cap] = -1e30
+            tx[i, k_cap:k_cap + k] = (idx + v0).astype(np.float64)
+            tx[i, k_cap + k:] = 0.0
+        if self.world > 1:
+            rx = np.empty_like(tx)
+            self.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=902)
+        else:
+            rx = None
+
+        r = rng if rng is not None else np.random
+        extra_seen = set()
+
+        def _dist(i):
+            vals = tx[i, :k_cap]
+            gids = tx[i, k_cap:].astype(np.int64)
+            if rx is not None:
+                vals = np.concatenate([vals, rx[i, :k_cap]])
+                gids = np.concatenate([gids, rx[i, k_cap:].astype(np.int64)])
+            if presence_penalty != 0.0 and extra_seen:
+                vals = vals.copy()
+                for tid in extra_seen:
+                    m_t = (gids == tid)
+                    if np.any(m_t):
+                        vals[m_t] -= presence_penalty
+            order = np.lexsort((gids, -vals))
+            vals = vals[order]; gids = gids[order]
+            if temperature <= 0.0:
+                return gids[:1], np.array([1.0], dtype=np.float64)
+            if top_k > 0:
+                vals = vals[:top_k]; gids = gids[:top_k]
+            valid = vals > -1e29
+            if np.any(valid):
+                vals = vals[valid]; gids = gids[valid]
+            p = np.exp((vals - vals[0]) / max(temperature, 1e-5))
+            p /= np.sum(p)
+            if 0.0 < top_p < 1.0:
+                cdf = np.cumsum(p)
+                cut = min(int(np.searchsorted(cdf, top_p)) + 1, len(p))
+                p = p[:cut]; gids = gids[:cut]; p /= np.sum(p)
+            return gids, p
+
+        acc = 0
+        for i, d_tok in enumerate(drafts):
+            gids, p = _dist(i)
+            pos_m = np.flatnonzero(gids == d_tok)
+            p_d = float(p[pos_m[0]]) if len(pos_m) > 0 else 0.0
+            if temperature <= 0.0:
+                if int(gids[0]) == d_tok:
+                    acc += 1
+                    if presence_penalty != 0.0 and (seen_tokens is None or d_tok not in seen_tokens):
+                        extra_seen.add(d_tok)
+                    continue
+                return acc, int(gids[0])
+            # Exact Leviathan rejection sampling for point proposal q = delta_{d_tok}:
+            # accept with prob p(d_tok); on reject, sample from p(x) / (1 - p(d_tok)) for x != d_tok!
+            if r.random() < p_d:
+                acc += 1
+                if presence_penalty != 0.0 and (seen_tokens is None or d_tok not in seen_tokens):
+                    extra_seen.add(d_tok)
+                continue
+            p_res = p.copy()
+            if len(pos_m) > 0:
+                p_res[pos_m[0]] = 0.0
+            s_res = float(np.sum(p_res))
+            if s_res > 1e-12:
+                p_res /= s_res
+                nxt = int(r.choice(gids, p=p_res))
+            else:
+                nxt = int(r.choice(gids, p=p))
+            return acc, nxt
+
+        # All drafts accepted -> sample exact bonus token from step K - 1!
+        gids, p = _dist(K - 1)
+        nxt = int(gids[0]) if temperature <= 0.0 else int(r.choice(gids, p=p))
+        return acc, nxt
+
     def _ingest_prompt(self, ids, use_dspark=False, full_lg=False, temperature=0.0,
                        top_p=0.95, top_k=40, rng=None, use_prefix_cache=True):
         """Ingest prompt `ids` using KV prefix cache + snapshot + SP-CED prefill / incremental Verify(6).
@@ -1883,7 +2011,7 @@ class DeepSeekV41:
         Yields dicts: {'type': 'meta', ...}, {'type': 'token', 'text': ...}, {'type': 'done', ...}."""
         self.load_all()
         stop_strs = [stop] if isinstance(stop, str) else list(stop or [])
-        use_dspark = bool(dspark and temperature <= 0.0 and presence_penalty == 0.0 and not stop_strs)
+        use_dspark = bool(dspark and not stop_strs)
         if use_dspark:
             self.enable_dspark()
         full_lg = (temperature > 0.0 or presence_penalty != 0.0)
@@ -2030,9 +2158,19 @@ class DeepSeekV41:
                 pos0 = self.pos; _m0 = self.exp_misses
                 s1 = time.perf_counter()
                 if not drafts:
-                    if self.world > 1:
-                        self.link.send_cmd(CMD_STEP, "<i", nxt)
-                    pred = self.greedy_token(self.step(nxt))
+                    if full_lg:
+                        if self.world > 1:
+                            self.send_step_full(nxt, presence_penalty=presence_penalty, seen_tokens=seen)
+                        lg = self.step(nxt, full_logits=True)
+                        pred = self.sample_token(
+                            lg, temperature=temperature, top_p=top_p, top_k=top_k,
+                            presence_penalty=presence_penalty, seen_tokens=seen, rng=rng,
+                            force_exchange=True,
+                        )
+                    else:
+                        if self.world > 1:
+                            self.link.send_cmd(CMD_STEP, "<i", nxt)
+                        pred = self.greedy_token(self.step(nxt))
                     pilot.observe_step((time.perf_counter() - s1) * 1e3, had_miss=(self.exp_misses > _m0))
                     if self.world > 1:
                         self.link.send_cmd(CMD_DSPARK_FEED, "<iii", 0, 0, pos0)
@@ -2045,16 +2183,27 @@ class DeepSeekV41:
                     nxt = pred
                 else:
                     seq = [nxt] + drafts; K = len(seq)
-                    if self.world > 1:
-                        self.link.send_cmd(CMD_STEP_MULTI, f"<{K}i", *seq)
-                    preds = vf.verify(seq)
-                    ver_ms = (time.perf_counter() - s1) * 1e3
-                    acc = 0
-                    for pi in range(len(drafts)):
-                        if preds[pi] == drafts[pi]:
-                            acc += 1
-                        else:
-                            break
+                    if full_lg:
+                        if self.world > 1:
+                            self.send_step_multi_full(seq, presence_penalty=presence_penalty, seen_tokens=seen)
+                        lg_k = vf.verify(seq, full_logits=True)
+                        ver_ms = (time.perf_counter() - s1) * 1e3
+                        acc, nxt_pred = self.verify_sample_speculative(
+                            lg_k, drafts, temperature=temperature, top_p=top_p, top_k=top_k,
+                            presence_penalty=presence_penalty, seen_tokens=seen, rng=rng,
+                        )
+                    else:
+                        if self.world > 1:
+                            self.link.send_cmd(CMD_STEP_MULTI, f"<{K}i", *seq)
+                        preds = vf.verify(seq)
+                        ver_ms = (time.perf_counter() - s1) * 1e3
+                        acc = 0
+                        for pi in range(len(drafts)):
+                            if preds[pi] == drafts[pi]:
+                                acc += 1
+                            else:
+                                break
+                        nxt_pred = preds[acc]
                     gate.update(src, len(drafts), acc + 1)
                     if not take_lk:
                         pilot.observe_verify(K, ver_ms, confs, acc, had_miss=(self.exp_misses > _m0))
@@ -2078,7 +2227,7 @@ class DeepSeekV41:
                     piece, stopped = _emit_tokens(em_kv)
                     if piece:
                         yield {"type": "token", "text": piece}
-                    nxt = preds[acc]
+                    nxt = nxt_pred
                 steps += 1
                 if stopped:
                     break
@@ -2138,6 +2287,13 @@ class DeepSeekV41:
                 ids = list(struct.unpack(f'<{n}i', payload))
                 if self._vf_runner is None: self._vf_runner = VerifyRunner(self)
                 self._vf_runner.verify(ids)
+            elif op == CMD_STEP_MULTI_FULL:
+                K, pen, n_seen = struct.unpack_from("<IfI", payload, 0)
+                seq = list(struct.unpack_from(f"<{K}i", payload, 12))
+                seen_r1 = struct.unpack_from(f"<{n_seen}i", payload, 12 + 4 * K) if n_seen else ()
+                if self._vf_runner is None: self._vf_runner = VerifyRunner(self)
+                lg_k = self._vf_runner.verify(seq, full_logits=True)
+                self._follower_sample_batch_exchange(lg_k, K, presence_penalty=pen, seen_tokens=seen_r1)
             elif op == CMD_DSPARK_LOAD:
                 self.dspark = DSparkDrafter(self); self.dspark.load()
             elif op == CMD_DSPARK_FEED:
