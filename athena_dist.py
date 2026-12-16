@@ -14,7 +14,7 @@ Ports and improves all low-latency / high-throughput tricks for Strix Halo clust
   - Dynamic per-token expert load balancing + custom ownership tables
   - Safe SSH PeerProcess launcher with automatic repo sync, port readiness wait, and guaranteed cleanup
 """
-import os, shlex, socket, struct, subprocess, sys, threading, time
+import concurrent.futures, os, shlex, socket, struct, subprocess, sys, threading, time
 import numpy as np
 
 DEFAULT_PORT = int(os.environ.get("ATHENA_DIST_PORT", "7741"))
@@ -179,6 +179,7 @@ class Link:
         self._bf16_tx = bytearray()
         self._bf16_rx = bytearray()
         self._owners = None  # optional per-item ownership table
+        self._pool = None    # lazy persistent 3-thread pool for large (>=256 KiB) full-duplex transfers
         if ctrl is not None:
             _tune_sock(ctrl)
             ctrl.settimeout(timeout if ctrl_timeout == "same" else ctrl_timeout)
@@ -358,6 +359,9 @@ class Link:
                     pass
         self.ctrl = None
         self.data.clear()
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+            self._pool = None
 
     # ---- ownership & dynamic per-token load balancing ------------------------------------
     def set_owners(self, owners_table):
@@ -400,27 +404,33 @@ class Link:
         op, buf = _recv_frame(self.ctrl, spin=self.spin, max_spin_sec=0.002)
         return (op, struct.unpack(fmt, buf)) if fmt else (op, buf)
 
-    # ---- raw full-duplex exchange (auto-striped across 2 cables when >= 120 KiB) ---------
+    def _get_pool(self):
+        if self._pool is None:
+            self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+        return self._pool
+
+    # ---- raw full-duplex exchange (auto-striped across 2 cables when >= 8 KiB) -----------
     def exchange_raw(self, tx_mv, rx_mv):
-        """Zero-header fixed-size full-duplex exchange (1 cable < 120 KiB, 2 cables >= 120 KiB).
-        Uses concurrent send/recv threads for payloads >= SPLIT_MIN_BYTES to prevent buffer deadlock."""
+        """Zero-header fixed-size full-duplex exchange (1 cable < 8 KiB, 2 cables >= 8 KiB).
+        Zero-thread fast path up to 256 KiB on 2 cables (<= 128 KiB/socket); persistent thread pool above."""
         n = len(tx_mv)
         if len(rx_mv) != n:
             raise ValueError(f"athena_dist: exchange_raw size mismatch ({n} != {len(rx_mv)})")
+        if len(self.data) >= 2 and n >= 8192 and n < SPLIT_MIN_BYTES * 2:
+            mid = (n // 2) & ~63
+            s0, s1 = self.data[0], self.data[1]
+            s0.sendall(tx_mv[:mid])
+            s1.sendall(tx_mv[mid:])
+            _recv_exact(s0, rx_mv[:mid], spin=self.spin)
+            _recv_exact(s1, rx_mv[mid:], spin=self.spin)
+            return
         if n < SPLIT_MIN_BYTES:
-            if len(self.data) >= 2 and n >= 8192:
-                mid = (n // 2) & ~63
-                s0, s1 = self.data[0], self.data[1]
-                s0.sendall(tx_mv[:mid])
-                s1.sendall(tx_mv[mid:])
-                _recv_exact(s0, rx_mv[:mid], spin=self.spin)
-                _recv_exact(s1, rx_mv[mid:], spin=self.spin)
-                return
             s0 = self.data[0]
             s0.sendall(tx_mv)
             _recv_exact(s0, rx_mv, spin=self.spin)
             return
 
+        pool = self._get_pool()
         if len(self.data) >= 2:
             mid = (n // 2) & ~63
             s0, s1 = self.data[0], self.data[1]
@@ -428,8 +438,7 @@ class Link:
 
             def _run_raw(sock, t_slice, r_slice):
                 t_err = []
-                th = threading.Thread(target=_safe_send_raw, args=(sock, t_slice, t_err), daemon=True)
-                th.start()
+                f_tx = pool.submit(_safe_send_raw, sock, t_slice, t_err)
                 try:
                     _recv_exact(sock, r_slice, spin=False)
                 except Exception as e:
@@ -437,22 +446,20 @@ class Link:
                     except OSError: pass
                     errs.append(e)
                 finally:
-                    th.join()
+                    f_tx.result()
                 if t_err:
                     errs.append(t_err[0])
 
-            t1 = threading.Thread(target=_run_raw, args=(s1, tx_mv[mid:], rx_mv[mid:]), daemon=True)
-            t1.start()
+            f1 = pool.submit(_run_raw, s1, tx_mv[mid:], rx_mv[mid:])
             _run_raw(s0, tx_mv[:mid], rx_mv[:mid])
-            t1.join()
+            f1.result()
             if errs:
                 raise errs[0]
             return
 
         s0 = self.data[0]
         t_err = []
-        th = threading.Thread(target=_safe_send_raw, args=(s0, tx_mv, t_err), daemon=True)
-        th.start()
+        f_tx = pool.submit(_safe_send_raw, s0, tx_mv, t_err)
         try:
             _recv_exact(s0, rx_mv, spin=False)
         except Exception:
@@ -460,7 +467,7 @@ class Link:
             except OSError: pass
             raise
         finally:
-            th.join()
+            f_tx.result()
         if t_err:
             raise t_err[0]
 
@@ -468,22 +475,23 @@ class Link:
         n = len(tx_mv)
         if len(rx_mv) != n:
             raise ValueError(f"athena_dist: exchange_bytes size mismatch ({n} != {len(rx_mv)})")
-        # Fast path: < SPLIT_MIN_BYTES fits in socket buffers without blocking -> ZERO threads!
+        # Zero-thread fast path: <= 128 KiB per socket fits in kernel buffers without blocking!
+        if len(self.data) >= 2 and n >= 8192 and n < SPLIT_MIN_BYTES * 2:
+            mid = (n // 2) & ~63
+            s0, s1 = self.data[0], self.data[1]
+            _send_frame(s0, tag, tx_mv[:mid])
+            _send_frame(s1, tag + 1, tx_mv[mid:])
+            _recv_frame(s0, tag, out_mv=rx_mv[:mid], spin=self.spin, exact=True)
+            _recv_frame(s1, tag + 1, out_mv=rx_mv[mid:], spin=self.spin, exact=True)
+            return
         if n < SPLIT_MIN_BYTES:
-            if len(self.data) >= 2 and n >= 8192:
-                mid = (n // 2) & ~63
-                s0, s1 = self.data[0], self.data[1]
-                _send_frame(s0, tag, tx_mv[:mid])
-                _send_frame(s1, tag + 1, tx_mv[mid:])
-                _recv_frame(s0, tag, out_mv=rx_mv[:mid], spin=self.spin, exact=True)
-                _recv_frame(s1, tag + 1, out_mv=rx_mv[mid:], spin=self.spin, exact=True)
-                return
             s0 = self.data[0]
             _send_frame(s0, tag, tx_mv)
             _recv_frame(s0, tag, out_mv=rx_mv, spin=self.spin, exact=True)
             return
 
-        # Large transfers (>= SPLIT_MIN_BYTES): threaded full-duplex across cable(s)
+        # Large transfers: persistent thread pool full-duplex across cable(s)
+        pool = self._get_pool()
         if len(self.data) >= 2:
             mid = (n // 2) & ~63
             s0, s1 = self.data[0], self.data[1]
@@ -491,8 +499,7 @@ class Link:
 
             def _run_cable(sock, t_slice, r_slice, ctag):
                 t_err = []
-                th = threading.Thread(target=_safe_send, args=(sock, ctag, t_slice, t_err), daemon=True)
-                th.start()
+                f_tx = pool.submit(_safe_send, sock, ctag, t_slice, t_err)
                 try:
                     _recv_frame(sock, ctag, out_mv=r_slice, spin=False, exact=True)
                 except Exception as e:
@@ -500,22 +507,20 @@ class Link:
                     except OSError: pass
                     errs.append(e)
                 finally:
-                    th.join()
+                    f_tx.result()
                 if t_err:
                     errs.append(t_err[0])
 
-            t1 = threading.Thread(target=_run_cable, args=(s1, tx_mv[mid:], rx_mv[mid:], tag + 1), daemon=True)
-            t1.start()
+            f1 = pool.submit(_run_cable, s1, tx_mv[mid:], rx_mv[mid:], tag + 1)
             _run_cable(s0, tx_mv[:mid], rx_mv[:mid], tag)
-            t1.join()
+            f1.result()
             if errs:
                 raise errs[0]
             return
 
         s0 = self.data[0]
         t_err = []
-        th = threading.Thread(target=_safe_send, args=(s0, tag, tx_mv, t_err), daemon=True)
-        th.start()
+        f_tx = pool.submit(_safe_send, s0, tag, tx_mv, t_err)
         try:
             _recv_frame(s0, tag, out_mv=rx_mv, spin=False, exact=True)
         except Exception:
@@ -523,7 +528,7 @@ class Link:
             except OSError: pass
             raise
         finally:
-            th.join()
+            f_tx.result()
         if t_err:
             raise t_err[0]
 
