@@ -13,6 +13,49 @@ import argparse, collections, concurrent.futures, ctypes, errno, json, math, mma
 _LIBC = ctypes.CDLL(None, use_errno=True)
 _LIBC.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
 _LIBC.pread.restype = ctypes.c_ssize_t
+
+class _Iovec(ctypes.Structure):
+    _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+_LIBC.preadv.argtypes = [ctypes.c_int, ctypes.POINTER(_Iovec), ctypes.c_int, ctypes.c_int64]
+_LIBC.preadv.restype = ctypes.c_ssize_t
+
+
+def _preadv_into(fd, iovs, off, tag):
+    """Scatter-gather O_DIRECT preadv loop: iovs=[(ptr, len), ...], handles partial reads/EINTR."""
+    bases = [int(p) for p, _ in iovs]
+    lens = [int(l) for _, l in iovs]
+    n_iov = len(iovs)
+    i = 0
+    boff = 0
+    while i < n_iov:
+        arr = (_Iovec * (n_iov - i))()
+        for j in range(n_iov - i):
+            b = bases[i + j]
+            le = lens[i + j]
+            if j == 0:
+                b += boff
+                le -= boff
+            arr[j].iov_base = b
+            arr[j].iov_len = le
+        r = _LIBC.preadv(fd, arr, n_iov - i, off)
+        if r < 0:
+            if ctypes.get_errno() == errno.EINTR:
+                continue
+            raise OSError(ctypes.get_errno(), f"repack preadv failed {tag} r={r}")
+        if r == 0:
+            raise OSError(errno.EIO, f"repack preadv EOF {tag}")
+        off += r
+        rem = r
+        while rem > 0 and i < n_iov:
+            avail = lens[i] - boff
+            if rem >= avail:
+                rem -= avail
+                i += 1
+                boff = 0
+            else:
+                boff += rem
+                rem = 0
 import numpy as np
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -35,6 +78,7 @@ from ssd_opt import (
 from prefill import PrefillRunner
 from verify import VerifyRunner
 from dspark import DSparkDrafter, SpecPilot
+from repack_codec import decode_scales_into
 
 CMD_PREFILL = 4
 CMD_STEP_MULTI = 5
@@ -180,7 +224,8 @@ class DeepSeekV41:
         self.hot_owner = None  # [40, 384] int8: 0 or 1 expert ownership split across ranks (map-independent)
         self._repack_idx = None
         self._repack_fd = None
-        self._repack_record_bytes = 18800640
+        self._repack_weights_bytes = 17694720
+        self._repack_slot_bytes = 18800640
         if load_weights:
             self.load_all()
 
@@ -804,15 +849,29 @@ class DeepSeekV41:
                 d["gr_attn_full"] = rec_full(0)
 
     def _ensure_exp_layout(self):
+        """Weights-first expert slot layout: [w1.w | w3.w | w2.w | w1.s | w3.s | w2.s].
+        Logical view indices stay slot[0..5]=w1.w,w1.s,w3.w,w3.s,w2.w,w2.s so GPU kernel pointer
+        packing is unchanged; weights occupy one contiguous 4KiB-aligned 17,694,720 B region
+        (zero-copy direct pread from repacked store) and scales follow contiguously for decode."""
         if not hasattr(self, "_exp_slabs"):
             self._exp_slabs = []
             self._exp_slab_pos = 0
             dim, inter = self.hp["dim"], self.hp["moe_inter"]
-            def a64(n): return (n + 63) & ~63
-            szs = [inter * (dim // 2), inter * (dim // 32), inter * (dim // 2), inter * (dim // 32), dim * (inter // 2), dim * (inter // 32)]
-            offs = []; cur = 0
-            for sz in szs: offs.append((cur, cur + sz)); cur += a64(sz)
-            self._exp_layout = (offs, (cur + 4095) & ~4095)
+            w1 = inter * (dim // 2)
+            s1 = inter * (dim // 32)
+            w2 = dim * (inter // 2)
+            s2 = dim * (inter // 32)
+            if w1 != w2 or s1 != s2 or w1 % 4096 or s1 % 4096:
+                raise RuntimeError(f"unexpected expert tensor sizes w1={w1} s1={s1} w2={w2} s2={s2}")
+            offs = [
+                (0, w1),                 # 0 w1.weight
+                (3 * w1, 3 * w1 + s1),   # 1 w1.scale
+                (w1, 2 * w1),            # 2 w3.weight
+                (3 * w1 + s1, 3 * w1 + 2 * s1),  # 3 w3.scale
+                (2 * w1, 3 * w1),        # 4 w2.weight
+                (3 * w1 + 2 * s1, 3 * w1 + 3 * s1),  # 5 w2.scale
+            ]
+            self._exp_layout = (offs, 3 * (w1 + s1))
         return self._exp_layout
 
     def _need_new_exp_slab(self):
@@ -855,48 +914,72 @@ class DeepSeekV41:
             return pair
 
     def _init_expert_repack(self):
-        """Open per-rank contiguous expert store (repack/rank{r}_experts.bin + .idx.json) if present."""
+        """Open per-rank v2 contiguous expert store (weights-first + compressed E8M0 scales)."""
         if os.environ.get("ATHENA_REPACK", "1") == "0":
             return
-        bin_p = os.path.join(self.path, "repack", f"rank{self.rank}_experts.bin")
-        idx_p = bin_p + ".idx.json"
-        if not (os.path.isfile(bin_p) and os.path.isfile(idx_p)):
-            return
-        try:
-            with open(idx_p, "r", encoding="utf-8") as fh:
-                d = json.load(fh)
-            idx = {(int(L), int(e)): int(off) for L, e, off in d["experts"]}
-            rec_b = int(d.get("record_bytes", 18800640))
-            fd = os.open(bin_p, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
-            self._repack_idx = idx
-            self._repack_fd = fd
-            self._repack_record_bytes = rec_b
-            print(f"[rank {self.rank}] repacked expert store: {len(idx)} records ({len(idx) * rec_b / 1e9:.1f} GB), owners_map={d.get('owners_map')}",
-                  file=sys.stderr, flush=True)
-        except Exception as e:
-            print(f"[rank {self.rank}] repack store ignored: {e}", file=sys.stderr, flush=True)
-            self._repack_idx = None
-            self._repack_fd = None
+        env_dir = os.environ.get("ATHENA_REPACK_DIR")
+        if env_dir:
+            dirs = [env_dir if os.path.isabs(env_dir) else os.path.join(self.path, env_dir)]
+        else:
+            dirs = [os.path.join(self.path, "repack_v2"), os.path.join(self.path, "repack")]
+        offs, slot_sz = self._ensure_exp_layout()
+        exp_wb = offs[4][1]  # weights end = 3 * w1.weight size
+        for out_dir in dirs:
+            bin_p = os.path.join(out_dir, f"rank{self.rank}_experts.bin")
+            idx_p = bin_p + ".idx.json"
+            if not (os.path.isfile(bin_p) and os.path.isfile(idx_p)):
+                continue
+            try:
+                with open(idx_p, "r", encoding="utf-8") as fh:
+                    d = json.load(fh)
+                if int(d.get("version", 0)) != 2 or d.get("layout") != "weights_first_compressed_scales":
+                    print(f"[rank {self.rank}] ignored non-v2 repack store {out_dir}", file=sys.stderr, flush=True)
+                    continue
+                idx = {(int(L), int(e)): (int(off), int(sl)) for L, e, off, sl in d["experts"]}
+                wb = int(d["weights_bytes"])
+                if wb != exp_wb or int(d.get("slot_bytes", slot_sz)) != slot_sz:
+                    print(f"[rank {self.rank}] repack size mismatch wb={wb} != {exp_wb} in {out_dir}",
+                          file=sys.stderr, flush=True)
+                    continue
+                fd = os.open(bin_p, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+                self._repack_idx = idx
+                self._repack_fd = fd
+                self._repack_weights_bytes = wb
+                self._repack_slot_bytes = slot_sz
+                store_b = sum(wb + ((sl + 4095) & ~4095) for _, sl in idx.values())
+                print(f"[rank {self.rank}] repacked v2 expert store: {len(idx)} records ({store_b/1e9:.1f} GB, "
+                      f"{(1 - store_b/(len(idx)*slot_sz))*100:.2f}% smaller), owners_map={d.get('owners_map')}",
+                      file=sys.stderr, flush=True)
+                return
+            except Exception as e:
+                print(f"[rank {self.rank}] repack store {out_dir} ignored: {e}", file=sys.stderr, flush=True)
+                self._repack_idx = None
+                self._repack_fd = None
 
     def _fill_expert_slot(self, L, eid, slot):
-        """Contiguous repacked record (1 zero-copy O_DIRECT pread directly into the slot), else legacy 2-chunk loader."""
+        """v2 repacked record: direct O_DIRECT pread weights into slot + pread compressed scales and decode in-place."""
         key = (L, eid)
-        off = self._repack_idx.get(key) if self._repack_idx is not None else None
-        if off is not None:
-            # Slot views are contiguous and 4KiB-aligned inside the GPU slab (record 18,800,640 B = 4590*4096),
-            # in exactly the record layout order; pread straight into GPU memory avoids any host memcpy.
+        info = self._repack_idx.get(key) if self._repack_idx is not None else None
+        if info is not None:
+            off, scale_len = info
+            wb = self._repack_weights_bytes
+            # Weights are contiguous at the 4KiB-aligned slot base (slot[6] = w1.weight ptr):
+            # slot[0]=w1.w, slot[2]=w3.w, slot[4]=w2.w occupy base..base+3*w1 contiguously.
+            # One preadv reads weights -> GPU slot and compressed scales -> aligned TLS buffer together.
             dst = int(slot[6])
-            total = self._repack_record_bytes
-            got = 0
-            while got < total:
-                r = _LIBC.pread(self._repack_fd, dst + got, total - got, off + got)
-                if r < 0:
-                    if ctypes.get_errno() == errno.EINTR:
-                        continue
-                    raise OSError(ctypes.get_errno(), f"repack pread failed on L={L} e={eid} r={r} got={got}/{total}")
-                if r == 0:
-                    raise OSError(errno.EIO, f"repack pread EOF on L={L} e={eid} got={got}/{total}")
-                got += r
+            need = (scale_len + 4095) & ~4095
+            smm = getattr(self._od_tls, "smm", None)
+            if smm is None:
+                smm = mmap.mmap(-1, 2 << 20)
+                self._od_tls.smm = smm
+                sarr = np.frombuffer(smm, dtype=np.uint8)
+                self._od_tls.sarr = sarr
+                self._od_tls.sptr = sarr.ctypes.data
+            if need > len(smm):
+                raise OSError(errno.ENOMEM, f"compressed scale blob too large: {need}")
+            sptr = self._od_tls.sptr
+            _preadv_into(self._repack_fd, ((dst, wb), (sptr, need)), off, f"L={L} e={eid}")
+            decode_scales_into(memoryview(smm)[:scale_len], (slot[1], slot[3], slot[5]))
             return
         p = f"layers.{L}.ffn.experts.{eid}"
         items = []
@@ -981,7 +1064,8 @@ class DeepSeekV41:
             f2 = self.index[tn]
             return (f2, self.header(f2)[tn]["data_offsets"][0])
         if self._repack_idx is not None:
-            io_order = sorted(zip(my_keys, slots), key=lambda it: self._repack_idx.get(it[0], 1 << 62))
+            io_order = sorted(zip(my_keys, slots),
+                              key=lambda it: self._repack_idx[it[0]][0] if it[0] in self._repack_idx else (1 << 62))
         else:
             io_order = sorted(zip(my_keys, slots), key=_disk_key)
         futs = [self.io_pool.submit(self._fill_expert_slot, L, eid, sl) for (L, eid), sl in io_order]

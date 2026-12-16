@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Repack routed experts into per-rank contiguous O_DIRECT records for faster SSD reads.
+"""Repack routed experts into per-rank contiguous O_DIRECT records, losslessly compressing E8M0 scales.
 
-Outputs under <weights>/repack/ (or --out-dir):
-  rank{R}_experts.bin        one contiguous 4KiB-aligned 18,800,640-byte record per owned expert
-                             layout = [w1.weight | w1.scale | w3.weight | w3.scale | w2.weight | w2.scale]
-                             = exactly the slot view order expected by model.py:_fill_expert_slot
-  rank{R}_experts.bin.idx.json   {"rank", "record_bytes", "owners_map", "experts": [[L, eid, offset], ...]}
+Outputs under <weights>/repack_v2/ (or --out-dir):
+  rank{R}_experts.bin        variable 4KiB-aligned records per owned expert:
+                             [w1.weight | w3.weight | w2.weight] (17,694,720 B, contiguous for 1 pread)
+                             + compressed scale blob for [w1.scale | w3.scale | w2.scale] (~145 KB vs 1.1 MB)
+                             + zero padding to 4KiB.
+  rank{R}_experts.bin.idx.json
+                             {"version": 2, "layout": "weights_first_compressed_scales",
+                              "weights_bytes": 17694720, "slot_bytes": 18800640, ...,
+                              "experts": [[L, eid, offset, scale_blob_len], ...]}
 
+Weights are moved byte-for-byte; scales use the lossless adaptive bit-pack codec in
+repack_codec.py (typically 1-bit + rare escapes, ~5.1% smaller total expert store).
 Ownership is computed from --owners-map (default ds41-pop.f32, independent of ATHENA_POP).
 Records are written in descending normalized-popularity order for sequential boot preload.
 """
@@ -17,12 +23,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "models", "deepseek_v41"))
 from ssd_opt import load_owners_asym
+from repack_codec import encode_scales
 
 _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
 _LIBC.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
 _LIBC.pread.restype = ctypes.c_ssize_t
 
 TENSOR_NAMES = ("w1.weight", "w1.scale", "w3.weight", "w3.scale", "w2.weight", "w2.scale")
+WEIGHT_NAMES = ("w1.weight", "w3.weight", "w2.weight")
+SCALE_NAMES = ("w1.scale", "w3.scale", "w2.scale")
 
 
 def _pread_into(fd, ptr, off, aligned_n, need):
@@ -93,7 +102,7 @@ def main():
             fds[f] = fd
         return fd
 
-    out_dir = a.out_dir or os.path.join(a.weights, "repack")
+    out_dir = a.out_dir or os.path.join(a.weights, "repack_v2")
     os.makedirs(out_dir, exist_ok=True)
     bin_p = os.path.join(out_dir, f"rank{a.rank}_experts.bin")
     idx_p = bin_p + ".idx.json"
@@ -107,12 +116,16 @@ def main():
         mmaps.append((mm, arr))
         ptrs.append(arr.ctypes.data)
 
-    # expected record size from one real expert
-    rec_bytes = 0
+    # expected sizes from one real expert
+    sizes = {}
     for tn in TENSOR_NAMES:
         f, lo, hi = meta(f"layers.0.ffn.experts.0.{tn}")
-        rec_bytes += hi - lo
-    assert rec_bytes == 18800640, rec_bytes
+        sizes[tn] = hi - lo
+    weights_bytes = sum(sizes[tn] for tn in WEIGHT_NAMES)
+    scales_raw = sum(sizes[tn] for tn in SCALE_NAMES)
+    slot_bytes = weights_bytes + scales_raw
+    assert (sizes["w1.weight"], sizes["w1.scale"]) == (5898240, 368640), sizes
+    assert weights_bytes % 4096 == 0 and slot_bytes == 18800640, (weights_bytes, slot_bytes)
 
     out = open(bin_p, "wb", buffering=8 << 20)
     entries = []
@@ -144,13 +157,24 @@ def main():
             for (_, tlo, thi, tn) in subs:
                 rel[tn] = (gi, tlo - a_lo, thi - tlo)
         start = written
-        for tn in TENSOR_NAMES:
+        w_written = 0
+        for tn in WEIGHT_NAMES:
             gi, ro, ln = rel[tn]
             out.write(memoryview(mmaps[gi][1])[ro:ro + ln])
-            written += ln
-        if written - start != rec_bytes:
-            sys.exit(f"record size mismatch at L={L} e={eid}: {written-start} != {rec_bytes}")
-        entries.append([L, eid, start])
+            w_written += ln
+        if w_written != weights_bytes:
+            sys.exit(f"weights size mismatch at L={L} e={eid}: {w_written} != {weights_bytes}")
+        scale_arrs = []
+        for tn in SCALE_NAMES:
+            gi, ro, ln = rel[tn]
+            scale_arrs.append(mmaps[gi][1][ro:ro + ln])
+        blob = encode_scales(scale_arrs)
+        out.write(blob)
+        pad = (-len(blob)) & 4095
+        if pad:
+            out.write(b"\0" * pad)
+        written += weights_bytes + len(blob) + pad
+        entries.append([L, eid, start, len(blob)])
         if (i + 1) % 250 == 0 or i + 1 == len(my_keys):
             dt = time.time() - t0
             print(f"  [{i+1:5d}/{len(my_keys)}] {written/1e9:6.1f} GB written ({written/1e6/max(dt,1e-6):5.0f} MB/s, elapsed={dt:.0f}s)", flush=True)
@@ -159,13 +183,18 @@ def main():
         os.close(fd)
     with open(idx_p, "w", encoding="utf-8") as fh:
         json.dump({
+            "version": 2,
+            "layout": "weights_first_compressed_scales",
             "rank": a.rank,
-            "record_bytes": rec_bytes,
+            "weights_bytes": weights_bytes,
+            "slot_bytes": slot_bytes,
+            "scales_raw_bytes": scales_raw,
+            "record_align": 4096,
             "owners_map": a.owners_map,
             "order": "owners_popularity",
             "experts": entries,
         }, fh)
-    print(f"[repack] done rank {a.rank}: {bin_p} ({written/1e9:.2f} GB) + {idx_p}", flush=True)
+    print(f"[repack] done rank {a.rank}: {bin_p} ({written/1e9:.2f} GB, {(1-written/(len(my_keys)*slot_bytes))*100:.2f}% smaller) + {idx_p}", flush=True)
 
 
 if __name__ == "__main__":
