@@ -72,7 +72,7 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
                 fargs.append("--dual")
             peer_proc = PeerProcess(peer, ROOT, f"models/{model_name}/model.py", fargs, port=dist_port)
             peer_proc.__enter__()
-            link = Link.connect(peer, port=dist_port, peer2=p2, spin=True, transport=transport)
+            link = Link.connect(peer, port=dist_port, peer2=p2, spin=True, transport=transport, timeout=900.0)
 
         model = ModelCls(weights_dir, gpu, link=link, max_seq=max_seq, cache_gb=cache_gb, preload_gb=preload_gb, load_weights=True)
         model.lookup_enabled = lookup

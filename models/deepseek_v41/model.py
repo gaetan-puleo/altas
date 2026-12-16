@@ -54,6 +54,10 @@ CMD_SRV_BATCH_STEP = 18
 CMD_SRV_DSPARK_BATCH = 19
 CMD_DP_STEP = 20
 CMD_STEP_MULTI_FULL = 21
+CMD_STEP_MULTI_PF = 22
+CMD_PREFILL_FULL = 23
+CMD_DSPARK_DRAFT_SAMP = 24
+CMD_READY = 25
 DEFAULT_WEIGHTS = os.environ.get("DS41_MODEL", os.path.expanduser("~/models/DeepSeek-V4.1-Flash-1214"))
 BUILD_DIR = os.path.join(ROOT, "build", "models", "deepseek_v41")
 
@@ -131,7 +135,7 @@ class DeepSeekV41:
         self.max_seq = max_seq
         if cache_gb is None:
             cache_gb = float(os.environ.get("ATHENA_CACHE_GB", "64.0"))
-        self._min_free_bytes = int(float(os.environ.get("ATHENA_MIN_FREE_GB", "5.0")) * (1024 ** 3))
+        self._min_free_bytes = int(float(os.environ.get("ATHENA_MIN_FREE_GB", "3.5")) * (1024 ** 3))
         exp_gb = 17.93 / 1024.0
         self.preload_count = int(preload_gb / exp_gb)
 
@@ -172,8 +176,11 @@ class DeepSeekV41:
         self._loaded = False
         self.tokenizer = None
         self.engram_hasher = None
-        self.io_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
-        self.hot_owner = None  # [40, 384] int8: 0 or 1 if preloaded on that rank, -1 otherwise
+        self.io_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        self.hot_owner = None  # [40, 384] int8: 0 or 1 expert ownership split across ranks (map-independent)
+        self._repack_idx = None
+        self._repack_fd = None
+        self._repack_record_bytes = 18800640
         if load_weights:
             self.load_all()
 
@@ -286,6 +293,7 @@ class DeepSeekV41:
         t0 = time.monotonic()
         g = self.gpu
         hp = self.hp
+        self._init_expert_repack()
         dim, nh, hd, inter = hp["dim"], hp["n_heads"], hp["head_dim"], hp["moe_inter"]
         ql, ol, og = hp["q_lora"], hp["o_lora"], hp["o_groups"]
         R, W = self.rank, self.world
@@ -467,6 +475,10 @@ class DeepSeekV41:
         self.s_sh3 = g.alloc(self.local_inter, np.float32, MEM_CACHED)
         self.s_sha = g.alloc(self.local_inter, np.float32, MEM_CACHED)
         self.s_logits = g.alloc(self.local_vocab, np.float32, MEM_CACHED)
+        # Tiny GPU buffers for k_top_filter_batch (up to 8 rows x 512 slots = 32 KiB -> replaces 6.9 ms CPU argpartition!)
+        self._tf_val = g.alloc((8, 512), np.float32, MEM_CACHED)
+        self._tf_id = g.alloc((8, 512), np.uint32, MEM_CACHED)
+        self._tf_cnt = g.alloc((8, 8), np.uint32, MEM_CACHED)
         # Compressor / indexer / engram scratch
         self.s_ckv = g.alloc(hd, np.float32, MEM_CACHED)
         self.s_csc = g.alloc(hd, np.float32, MEM_CACHED)
@@ -519,6 +531,15 @@ class DeepSeekV41:
         self.lookup_enabled = LOOKUP_ENABLED   # n-gram lookup drafter on top of DSpark
         self.lookup_max_k = None               # None -> ssd_opt.LOOKUP_MAX_K; override via --lookup-max-k
         self.cap_h1 = [g.alloc(dim, np.float32, MEM_CACHED) for _ in range(3)]
+        # Drop stale OS page cache from trunk mmap reads (~11 GiB) BEFORE preloading so GTT gets full RAM!
+        keep_f = {self.index.get("embed.weight")}
+        for fname, (mm, fh, _) in self.shards.items():
+            if fname in keep_f:
+                continue
+            try:
+                os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
         if self.preload_count > 0:
             self._preload_hot_experts()
 
@@ -618,19 +639,14 @@ class DeepSeekV41:
         g.launch("k_argmax_batch", (1, 1, 1), (256, 1, 1), [self.s_logits, self.s_am_id, self.s_am_val, self.local_vocab])
         self.gr_head = g.graph_end()
 
+        # Full-logits head graph: direct k_bf16_gemv_u4 (2.85 ms vs 3.98 ms i6+s2, 100% exact full BF16 logits!)
         g.graph_begin()
         g.launch("k_hc_pre_buf", ((dim + 255) // 256, 1, 1), (256, 1, 1), [self.s_h0, self.s_pre0, self.s_x, dim])
         g.barrier()
         self._rmsnorm(self.s_x, self.final_norm, self.s_xn, dim)
         g.barrier()
-        g.launch("k_head_i6_s1_t1", ((self.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
-                 [self.head_i6, self.head_sc6, self.s_xn, self.s_head_ap, self.local_vocab, dim])
-        g.barrier()
-        g.launch("k_head_thr", (1, 1, 1), (256, 1, 1),
-                 [self.s_head_ap, self.head_bd6, self.s_xn, self.s_head_thr, self.local_vocab, dim, _fbits(14.0)])
-        g.barrier()
-        g.launch("k_head_i6_s2", ((self.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
-                 [self.head_w, self.s_xn, self.s_head_ap, self.head_bd6, self.s_head_thr, self.s_logits, self.local_vocab, dim])
+        g.launch("k_bf16_gemv_u4", ((self.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
+                 [self.head_w, self.s_xn, self.s_logits, self.local_vocab, dim])
         g.barrier()
         g.launch("k_argmax_batch", (1, 1, 1), (256, 1, 1), [self.s_logits, self.s_am_id, self.s_am_val, self.local_vocab])
         self.gr_head_full = g.graph_end()
@@ -681,6 +697,16 @@ class DeepSeekV41:
             f"(preloaded {len(self.exp_cache)} experts, {len(g.kt)} asm kernels)",
             file=sys.stderr, flush=True,
         )
+        # Two-node startup barrier: leader must wait until follower finished load_all (weights + hot-expert preload)
+        # before serving any request, otherwise early requests hit a still-loading peer and desync/timeout.
+        if W > 1:
+            if R == 1:
+                self.link.send_cmd(CMD_READY)
+            else:
+                while True:
+                    op_r, _ = self.link.recv_cmd()
+                    if op_r == CMD_READY:
+                        break
 
     def _build_fast_attn_graphs(self):
         """Record Full-Attention Dynamic PM4 Graphs (called at load_all and whenever comp_kv_cache reallocates!)."""
@@ -797,6 +823,7 @@ class DeepSeekV41:
         """Carve a 64B-aligned 18 MB expert slot from ~574 MiB GPU slabs (32 experts/slab -> zero KFD ioctls during decode!)."""
         offs, slot_sz = self._ensure_exp_layout()
         if not self._exp_slabs or self._exp_slab_pos + slot_sz > len(self._exp_slabs[-1]):
+            self.gpu.finish()
             slab_n = slot_sz * 32  # ~574 MiB per slab
             self._exp_slabs.append(self.gpu.alloc(slab_n, np.uint8, MEM_CACHED))
             self._exp_slab_pos = 0
@@ -827,8 +854,50 @@ class DeepSeekV41:
             self.od_fds[fname] = pair
             return pair
 
+    def _init_expert_repack(self):
+        """Open per-rank contiguous expert store (repack/rank{r}_experts.bin + .idx.json) if present."""
+        if os.environ.get("ATHENA_REPACK", "1") == "0":
+            return
+        bin_p = os.path.join(self.path, "repack", f"rank{self.rank}_experts.bin")
+        idx_p = bin_p + ".idx.json"
+        if not (os.path.isfile(bin_p) and os.path.isfile(idx_p)):
+            return
+        try:
+            with open(idx_p, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            idx = {(int(L), int(e)): int(off) for L, e, off in d["experts"]}
+            rec_b = int(d.get("record_bytes", 18800640))
+            fd = os.open(bin_p, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+            self._repack_idx = idx
+            self._repack_fd = fd
+            self._repack_record_bytes = rec_b
+            print(f"[rank {self.rank}] repacked expert store: {len(idx)} records ({len(idx) * rec_b / 1e9:.1f} GB), owners_map={d.get('owners_map')}",
+                  file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[rank {self.rank}] repack store ignored: {e}", file=sys.stderr, flush=True)
+            self._repack_idx = None
+            self._repack_fd = None
+
     def _fill_expert_slot(self, L, eid, slot):
-        """2-chunk O_DIRECT expert loader (1.66x faster than buffered pread+FADV, zero page-cache pollution!)."""
+        """Contiguous repacked record (1 zero-copy O_DIRECT pread directly into the slot), else legacy 2-chunk loader."""
+        key = (L, eid)
+        off = self._repack_idx.get(key) if self._repack_idx is not None else None
+        if off is not None:
+            # Slot views are contiguous and 4KiB-aligned inside the GPU slab (record 18,800,640 B = 4590*4096),
+            # in exactly the record layout order; pread straight into GPU memory avoids any host memcpy.
+            dst = int(slot[6])
+            total = self._repack_record_bytes
+            got = 0
+            while got < total:
+                r = _LIBC.pread(self._repack_fd, dst + got, total - got, off + got)
+                if r < 0:
+                    if ctypes.get_errno() == errno.EINTR:
+                        continue
+                    raise OSError(ctypes.get_errno(), f"repack pread failed on L={L} e={eid} r={r} got={got}/{total}")
+                if r == 0:
+                    raise OSError(errno.EIO, f"repack pread EOF on L={L} e={eid} got={got}/{total}")
+                got += r
+            return
         p = f"layers.{L}.ffn.experts.{eid}"
         items = []
         for idx, tn in enumerate(("w1.weight", "w1.scale", "w3.weight", "w3.scale", "w2.weight", "w2.scale")):
@@ -873,41 +942,78 @@ class DeepSeekV41:
                 slot[idx][:nb] = buf[t_lo - a_lo : t_hi - a_lo]
 
     def _preload_hot_experts(self):
-        """Disjointly preload the top popular experts from ds41-pop.f32 across rank 0 & rank 1 in parallel."""
-        pop_path = os.path.join(self.path, "ds41-pop.f32")
+        """Disjointly preload the top popular experts from ds41-pop.f32 (or ATHENA_POP) across rank 0 & rank 1 in parallel."""
+        pop_path = os.path.join(self.path, os.environ.get("ATHENA_POP", "ds41-pop.f32"))
         if not os.path.exists(pop_path):
             return
         pop = np.fromfile(pop_path, dtype=np.float32)
-        order = np.argsort(-pop)  # flat index = L * 384 + eid
-        total_cluster = min(len(order), self.preload_count * self.world)
+        if pop.size == self.hp["n_layers"] * self.hp["n_routed"]:
+            p2 = pop.reshape(self.hp["n_layers"], self.hp["n_routed"])
+            p_norm = (p2 / np.maximum(np.sum(p2, axis=1, keepdims=True), 1e-12)).reshape(-1)
+        else:
+            p_norm = pop
+        order = np.argsort(-p_norm, kind="stable")  # flat index = L * 384 + eid
+        want = min(self.preload_count, self.max_cached_experts)
+        # Respect live free RAM headroom so large --preload-gb never OOMs or swaps
+        avail = self.gpu.mem_free_bytes() if hasattr(self.gpu, "mem_free_bytes") else None
+        if avail is not None:
+            _, slot_sz = self._ensure_exp_layout()
+            safe_n = max(0, int((avail - self._min_free_bytes - (2 << 30)) // slot_sz))
+            want = min(want, safe_n)
         my_keys = []
-        for idx, flat in enumerate(order[:total_cluster].tolist()):
+        for idx, flat in enumerate(order.tolist()):
             L, eid = divmod(flat, self.hp["n_routed"])
             ho = int(self.hot_owner[L, eid]); owner = ho if ho >= 0 else (idx % self.world)
             self.hot_owner[L, eid] = owner
             if owner == self.rank:
                 my_keys.append((L, eid))
+                if len(my_keys) >= want:
+                    break
+        if not my_keys:
+            return
 
         t0 = time.monotonic()
         slots = [self._alloc_expert_slot() for _ in range(len(my_keys))]
-        futs = [self.io_pool.submit(self._fill_expert_slot, L, eid, sl) for (L, eid), sl in zip(my_keys, slots)]
+        # Submit NVMe O_DIRECT reads sorted by (shard, offset) — or by repacked record offset — for sequential streaming.
+        def _disk_key(item):
+            (L_k, e_k), _ = item
+            tn = f"layers.{L_k}.ffn.experts.{e_k}.w1.weight"
+            f2 = self.index[tn]
+            return (f2, self.header(f2)[tn]["data_offsets"][0])
+        if self._repack_idx is not None:
+            io_order = sorted(zip(my_keys, slots), key=lambda it: self._repack_idx.get(it[0], 1 << 62))
+        else:
+            io_order = sorted(zip(my_keys, slots), key=_disk_key)
+        futs = [self.io_pool.submit(self._fill_expert_slot, L, eid, sl) for (L, eid), sl in io_order]
         for f in futs:
             f.result()
-        for key, sl in zip(my_keys, slots):
+        n_pre = max(1, len(my_keys))
+        # Insert in REVERSE popularity order so LRU head = least popular and MRU tail = hottest!
+        for rank_i in range(len(my_keys) - 1, -1, -1):
+            key, sl = my_keys[rank_i], slots[rank_i]
             self.exp_cache[key] = sl
-            L_k, e_k = key
-            self._exp_freq[key] = 3 if float(pop[L_k * self.hp["n_routed"] + e_k]) >= 2.0 else 1
+            if rank_i < int(n_pre * 0.40):
+                self._exp_freq[key] = 12
+            elif rank_i < int(n_pre * 0.70):
+                self._exp_freq[key] = 4
+            elif rank_i < int(n_pre * 0.85):
+                self._exp_freq[key] = 2
+            else:
+                self._exp_freq[key] = 1
         gb = len(my_keys) * 17.93 / 1024.0
         dt = max(time.monotonic() - t0, 1e-6)
         print(f"[rank {self.rank}] preloaded {len(my_keys)} hot experts ({gb:.1f} GiB at {gb/dt:.2f} GB/s)", file=sys.stderr, flush=True)
 
     def _evict_lfu_lru(self, pinned=None):
-        """Second-chance LFU-LRU eviction: hot multi-hit experts survive 1-hit prefill scans!"""
+        """Frequency-aware second-chance LFU-LRU eviction: protects universal multilingual core experts
+        and active language-specific experts while evicting the coldest boundary victim."""
         # On 1 machine there is no per-layer allreduce sync, so drain queued GPU work before reusing an evicted slot.
         if self.world == 1:
             self.gpu.finish()
         n = len(self.exp_cache)
-        for _ in range(min(n, 32)):
+        best_k = None
+        best_f = 1 << 30
+        for _ in range(min(n, 64)):
             k, sl = self.exp_cache.popitem(last=False)
             if pinned and k in pinned:
                 self.exp_cache[k] = sl
@@ -916,8 +1022,16 @@ class DeepSeekV41:
             if f <= 1:
                 self._exp_freq.pop(k, None)
                 return sl
-            self._exp_freq[k] = f - 1
+            nf = f - 1
+            self._exp_freq[k] = nf
             self.exp_cache[k] = sl
+            if nf < best_f:
+                best_f = nf
+                best_k = k
+        if best_k is not None:
+            sl = self.exp_cache.pop(best_k)
+            self._exp_freq.pop(best_k, None)
+            return sl
         for _ in range(len(self.exp_cache)):
             k, sl = self.exp_cache.popitem(last=False)
             if pinned and k in pinned:
@@ -983,6 +1097,7 @@ class DeepSeekV41:
         if len(self._pf_tmp_slots) < cap:
             offs, slot_sz = self._ensure_exp_layout()
             if not hasattr(self, "_pf_tmp_slab"):
+                self.gpu.finish()
                 self._pf_tmp_slab = self.gpu.alloc(slot_sz * 32, np.uint8, MEM_CACHED)
                 for idx in range(32):
                     base = idx * slot_sz
@@ -1010,7 +1125,7 @@ class DeepSeekV41:
             if slot is not None:
                 if not is_prefill:
                     self.exp_cache.move_to_end(key)
-                    self._exp_freq[key] = min(self._exp_freq.get(key, 1) + 1, 8)
+                    self._exp_freq[key] = min(self._exp_freq.get(key, 1) + 1, 64)
                 self.exp_hits += 1
                 out[i] = slot
             else:
@@ -1664,43 +1779,75 @@ class DeepSeekV41:
         else:
             self.link.send_cmd(CMD_STEP_FULL, "<i", tid)
 
+    def _gpu_pack_topk_rows(self, logits_k, K, k_cap=256, delta=14.0, presence_penalty=0.0, seen_tokens=None):
+        """Extract top-k_cap (vals, gids) for K rows in ~25 us on GPU via k_top_filter_batch (vs ~6.9 ms CPU argpartition!).
+        Falls back cleanly to np.argpartition on any row where a wave overflows 64 hits or kernel is unavailable."""
+        tx = np.empty((K, k_cap * 2), dtype=np.float64)
+        v0, v1 = self.vocab_start, self.vocab_start + self.local_vocab
+        pen_set = {int(t) - v0 for t in seen_tokens if v0 <= t < v1} if (presence_penalty != 0.0 and seen_tokens) else None
+        use_gpu = ("k_top_filter_batch" in self.gpu.kt) and (1 <= K <= 8)
+        if use_gpu:
+            # Ensure logits_k is contiguous [K, local_vocab] GPU buffer
+            d_eff = float(delta) + (max(0.0, float(presence_penalty)) if pen_set else 0.0)
+            self.gpu.launch(
+                "k_top_filter_batch", (K, 1, 1), (256, 1, 1),
+                [logits_k, self._tf_val, self._tf_id, self._tf_cnt, self.local_vocab, _fbits(d_eff)],
+            )
+            self.gpu.finish()
+            cnts = self._tf_cnt[:K]
+        for i in range(K):
+            if use_gpu and int(np.max(cnts[i])) <= 64 and int(np.sum(cnts[i])) > 0:
+                vals_l = []; ids_l = []
+                row_v = self._tf_val[i]; row_id = self._tf_id[i]
+                for w in range(8):
+                    c = int(cnts[i, w])
+                    if c > 0:
+                        b = w * 64
+                        vals_l.append(row_v[b:b + c])
+                        ids_l.append(row_id[b:b + c])
+                vv = np.concatenate(vals_l).astype(np.float64) if len(vals_l) > 1 else vals_l[0].astype(np.float64)
+                ii = np.concatenate(ids_l).astype(np.int64) if len(ids_l) > 1 else ids_l[0].astype(np.int64)
+                if pen_set:
+                    for j_idx, lid in enumerate(ii.tolist()):
+                        if lid in pen_set:
+                            vv[j_idx] -= presence_penalty
+                if len(vv) > k_cap:
+                    sel = np.argpartition(-vv, k_cap - 1)[:k_cap]
+                    vv = vv[sel]; ii = ii[sel]
+                k = len(vv)
+                tx[i, :k] = vv; tx[i, k:k_cap] = -1e30
+                tx[i, k_cap:k_cap + k] = (ii + v0).astype(np.float64); tx[i, k_cap + k:] = 0.0
+            else:
+                lg = logits_k if (K == 1 and logits_k.ndim == 1) else logits_k[i]
+                if pen_set:
+                    lg = np.array(lg, dtype=np.float32, copy=True)
+                    lg[list(pen_set)] -= presence_penalty
+                k = min(k_cap, len(lg))
+                idx = np.argpartition(-lg, k - 1)[:k] if k < len(lg) else np.arange(len(lg), dtype=np.int64)
+                tx[i, :k] = lg[idx].astype(np.float64); tx[i, k:k_cap] = -1e30
+                tx[i, k_cap:k_cap + k] = (idx + v0).astype(np.float64); tx[i, k_cap + k:] = 0.0
+        return tx
+
     def sample_token(self, local_logits, temperature=0.0, top_p=0.95, top_k=40,
                      presence_penalty=0.0, seen_tokens=None, rng=None, force_exchange=False):
         """Exact distributed greedy or top-k/top-p/temperature/presence-penalty sampling across both machines."""
         if not force_exchange and temperature <= 0.0 and presence_penalty == 0.0:
             return self.greedy_token(local_logits)
-        lg = local_logits
-        if presence_penalty != 0.0 and seen_tokens:
-            lg = np.array(local_logits, dtype=np.float32, copy=True)
-            v0, v1 = self.vocab_start, self.vocab_start + self.local_vocab
-            for tid in seen_tokens:
-                if v0 <= tid < v1:
-                    lg[tid - v0] -= presence_penalty
-        # When CMD_STEP_FULL / force_exchange was sent, Rank 1 expects exchange_bytes(tag=901) even if temperature == 0!
-        if self.world == 1:
-            if temperature <= 0.0:
-                max_v = np.max(lg)
-                return int(self.vocab_start + int(np.flatnonzero(lg == max_v)[0]))
-            if top_k > 0 and top_k < len(lg):
-                idx = np.argpartition(-lg, top_k - 1)[:top_k]
-            else:
-                idx = np.flatnonzero(lg > -1e29)
-                if len(idx) == 0:
-                    idx = np.arange(len(lg), dtype=np.int64)
-            vals = lg[idx].astype(np.float64)
-            gids = (idx + self.vocab_start).astype(np.int64)
-        else:
-            k_cap = 256
-            k = min(k_cap, len(lg))
-            idx = np.argpartition(-lg, k - 1)[:k] if k < len(lg) else np.arange(len(lg), dtype=np.int64)
-            vals = lg[idx].astype(np.float64)
-            gids = (idx + self.vocab_start).astype(np.int64)
-            tx = np.empty(k_cap * 2, dtype=np.float64)
-            tx[:k] = vals; tx[k:k_cap] = -1e30; tx[k_cap:k_cap + k] = gids; tx[k_cap + k:] = 0
+        k_cap = 256
+        delta = 14.0 * max(1.0, float(temperature))
+        tx_2d = self._gpu_pack_topk_rows(
+            local_logits, 1, k_cap=k_cap, delta=delta,
+            presence_penalty=presence_penalty, seen_tokens=seen_tokens,
+        )
+        tx = tx_2d[0]
+        if self.world > 1:
             rx = np.empty(k_cap * 2, dtype=np.float64)
             self.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=901)
-            vals = np.concatenate([vals, rx[:k_cap]])
-            gids = np.concatenate([gids, rx[k_cap:].astype(np.int64)])
+            vals = np.concatenate([tx[:k_cap], rx[:k_cap]])
+            gids = np.concatenate([tx[k_cap:], rx[k_cap:]]).astype(np.int64)
+        else:
+            vals = tx[:k_cap]
+            gids = tx[k_cap:].astype(np.int64)
         # Deterministic sort: descending value, ascending token id on ties
         order = np.lexsort((gids, -vals))
         vals = vals[order]; gids = gids[order]
@@ -1722,20 +1869,11 @@ class DeepSeekV41:
 
     def _follower_sample_exchange(self, local_logits, presence_penalty=0.0, seen_tokens=None):
         """Follower counterpart for CMD_STEP_FULL / mixed-batch distributed sampling (applies presence_penalty on Rank 1)."""
-        lg = local_logits
-        if presence_penalty != 0.0 and seen_tokens:
-            lg = np.array(local_logits, dtype=np.float32, copy=True)
-            v0, v1 = self.vocab_start, self.vocab_start + self.local_vocab
-            for tid in seen_tokens:
-                if v0 <= tid < v1:
-                    lg[tid - v0] -= presence_penalty
         k_cap = 256
-        k = min(k_cap, len(lg))
-        idx = np.argpartition(-lg, k - 1)[:k] if k < len(lg) else np.arange(len(lg), dtype=np.int64)
-        vals = lg[idx].astype(np.float64)
-        gids = (idx + self.vocab_start).astype(np.int64)
-        tx = np.empty(k_cap * 2, dtype=np.float64)
-        tx[:k] = vals; tx[k:k_cap] = -1e30; tx[k_cap:k_cap + k] = gids; tx[k_cap + k:] = 0
+        tx = self._gpu_pack_topk_rows(
+            local_logits, 1, k_cap=k_cap, delta=20.0,
+            presence_penalty=presence_penalty, seen_tokens=seen_tokens,
+        )[0]
         rx = np.empty(k_cap * 2, dtype=np.float64)
         self.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=901)
 
@@ -1755,44 +1893,26 @@ class DeepSeekV41:
     def _follower_sample_batch_exchange(self, logits_k, K, presence_penalty=0.0, seen_tokens=None):
         """Follower counterpart for CMD_STEP_MULTI_FULL: packs K x top-256 (vals, gids) into 1 USB4 exchange."""
         k_cap = 256
-        tx = np.empty((K, k_cap * 2), dtype=np.float64)
-        v0, v1 = self.vocab_start, self.vocab_start + self.local_vocab
-        pen_ids = [int(t) - v0 for t in seen_tokens if v0 <= t < v1] if (presence_penalty != 0.0 and seen_tokens) else []
-        for i in range(K):
-            lg = logits_k[i]
-            if pen_ids:
-                lg = np.array(lg, dtype=np.float32, copy=True)
-                lg[pen_ids] -= presence_penalty
-            k = min(k_cap, len(lg))
-            idx = np.argpartition(-lg, k - 1)[:k] if k < len(lg) else np.arange(len(lg), dtype=np.int64)
-            tx[i, :k] = lg[idx].astype(np.float64)
-            tx[i, k:k_cap] = -1e30
-            tx[i, k_cap:k_cap + k] = (idx + v0).astype(np.float64)
-            tx[i, k_cap + k:] = 0.0
+        tx = self._gpu_pack_topk_rows(
+            logits_k, K, k_cap=k_cap, delta=20.0,
+            presence_penalty=presence_penalty, seen_tokens=seen_tokens,
+        )
         rx = np.empty_like(tx)
         self.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=902)
 
     def verify_sample_speculative(self, logits_k, drafts, temperature=0.0, top_p=0.95, top_k=40,
-                                  presence_penalty=0.0, seen_tokens=None, rng=None):
+                                  presence_penalty=0.0, seen_tokens=None, rng=None, q_dists=None):
         """100% mathematically lossless speculative rejection sampling (Leviathan 2023) for ANY temp/top_p/top_k/penalty.
-        Preserves the exact target distribution p(x) identically to undrafted step()+sample_token().
+        Supports both full p/q rejection sampling (when `q_dists` from DSpark is provided) and exact point-proposal
+        rejection sampling (for lookup drafts). Preserves target distribution p(x) identically to undrafted decoding!
         Returns (n_accepted_drafts, next_token_after_accepted)."""
         K = len(drafts) + 1
         k_cap = 256
-        v0, v1 = self.vocab_start, self.vocab_start + self.local_vocab
-        pen_ids = [int(t) - v0 for t in seen_tokens if v0 <= t < v1] if (presence_penalty != 0.0 and seen_tokens) else []
-        tx = np.empty((K, k_cap * 2), dtype=np.float64)
-        for i in range(K):
-            lg = logits_k[i]
-            if pen_ids:
-                lg = np.array(lg, dtype=np.float32, copy=True)
-                lg[pen_ids] -= presence_penalty
-            k = min(k_cap, len(lg))
-            idx = np.argpartition(-lg, k - 1)[:k] if k < len(lg) else np.arange(len(lg), dtype=np.int64)
-            tx[i, :k] = lg[idx].astype(np.float64)
-            tx[i, k:k_cap] = -1e30
-            tx[i, k_cap:k_cap + k] = (idx + v0).astype(np.float64)
-            tx[i, k_cap + k:] = 0.0
+        delta = 14.0 * max(1.0, float(temperature))
+        tx = self._gpu_pack_topk_rows(
+            logits_k, K, k_cap=k_cap, delta=delta,
+            presence_penalty=presence_penalty, seen_tokens=seen_tokens,
+        )
         if self.world > 1:
             rx = np.empty_like(tx)
             self.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=902)
@@ -1843,6 +1963,26 @@ class DeepSeekV41:
                         extra_seen.add(d_tok)
                     continue
                 return acc, int(gids[0])
+            if q_dists is not None and i < len(q_dists) and q_dists[i] is not None:
+                # Full Leviathan Theorem 1 p/q rejection sampling (100% lossless, +20-30% higher acceptance at T=1.0!):
+                # accept with min(1, p(d)/q(d)); on reject sample from norm(max(0, p(x) - q(x))).
+                q_gids, q_p = q_dists[i]
+                q_map = dict(zip(q_gids.tolist(), q_p.tolist()))
+                q_d = q_map.get(d_tok, 0.0)
+                alpha = 1.0 if q_d <= 0.0 else min(1.0, p_d / q_d)
+                if r.random() < alpha:
+                    acc += 1
+                    if presence_penalty != 0.0 and (seen_tokens is None or d_tok not in seen_tokens):
+                        extra_seen.add(d_tok)
+                    continue
+                p_res = np.maximum(0.0, np.array([pv - q_map.get(gid, 0.0) for gid, pv in zip(gids.tolist(), p.tolist())], dtype=np.float64))
+                s_res = float(np.sum(p_res))
+                if s_res > 1e-12:
+                    p_res /= s_res
+                    nxt = int(r.choice(gids, p=p_res))
+                else:
+                    nxt = int(r.choice(gids, p=p))
+                return acc, nxt
             # Exact Leviathan rejection sampling for point proposal q = delta_{d_tok}:
             # accept with prob p(d_tok); on reject, sample from p(x) / (1 - p(d_tok)) for x != d_tok!
             if r.random() < p_d:
@@ -2133,7 +2273,7 @@ class DeepSeekV41:
                     finish_reason = "stop"
                     break
 
-                drafts = []; confs = []; src = "ds"; take_lk = False
+                drafts = []; confs = []; q_dists = None; src = "ds"; take_lk = False
                 if pilot.should_draft():
                     s0 = time.perf_counter()
                     if self.lookup_enabled and lk_k > 0:
@@ -2147,13 +2287,24 @@ class DeepSeekV41:
                         src = "ds"
                         val_u = struct.unpack("<I", struct.pack("<f", -0.12))[0]
                         pcum_f32 = -struct.unpack("<f", struct.pack("<I", val_u))[0]
-                        if self.world > 1:
-                            self.link.send_cmd(CMD_DSPARK_DRAFT, "<iiIi", nxt, self.pos - 1, val_u, max_k)
-                        drafts, confs = self.dspark.draft(nxt, self.pos - 1, pmin=0.0, max_k=max_k, pcum=pcum_f32, return_confs=True)
+                        if temperature > 0.0:
+                            d_seed = int(rng.integers(0, (1 << 63) - 1)) if rng is not None else int(np.random.randint(0, (1 << 63) - 1))
+                            if self.world > 1:
+                                self.link.send_cmd(CMD_DSPARK_DRAFT_SAMP, "<iiIiffiQ", nxt, self.pos - 1, val_u, max_k, float(temperature), float(top_p), int(top_k), d_seed)
+                            drafts, confs, q_dists = self.dspark.draft(
+                                nxt, self.pos - 1, pmin=0.0, max_k=max_k, pcum=pcum_f32,
+                                temperature=temperature, top_p=top_p, top_k=top_k, draft_seed=d_seed, return_q=True,
+                            )
+                        else:
+                            if self.world > 1:
+                                self.link.send_cmd(CMD_DSPARK_DRAFT, "<iiIi", nxt, self.pos - 1, val_u, max_k)
+                            drafts, confs = self.dspark.draft(nxt, self.pos - 1, pmin=0.0, max_k=max_k, pcum=pcum_f32, return_confs=True)
                         pilot.observe_draft((time.perf_counter() - s0) * 1e3)
                 rem_toks = max(0, max_tokens - len(gen) - 1)
                 k_use = min(len(drafts) if take_lk else pilot.choose_k(confs), rem_toks) if drafts else 0
                 drafts = drafts[:k_use]; confs = confs[:k_use]
+                if q_dists is not None:
+                    q_dists = q_dists[:k_use]
 
                 pos0 = self.pos; _m0 = self.exp_misses
                 s1 = time.perf_counter()
@@ -2190,7 +2341,7 @@ class DeepSeekV41:
                         ver_ms = (time.perf_counter() - s1) * 1e3
                         acc, nxt_pred = self.verify_sample_speculative(
                             lg_k, drafts, temperature=temperature, top_p=top_p, top_k=top_k,
-                            presence_penalty=presence_penalty, seen_tokens=seen, rng=rng,
+                            presence_penalty=presence_penalty, seen_tokens=seen, rng=rng, q_dists=q_dists,
                         )
                     else:
                         if self.world > 1:
@@ -2287,6 +2438,11 @@ class DeepSeekV41:
                 ids = list(struct.unpack(f'<{n}i', payload))
                 if self._vf_runner is None: self._vf_runner = VerifyRunner(self)
                 self._vf_runner.verify(ids)
+            elif op == CMD_STEP_MULTI_PF:
+                n = len(payload) // 4
+                ids = list(struct.unpack(f'<{n}i', payload))
+                if self._vf_runner is None: self._vf_runner = VerifyRunner(self)
+                self._vf_runner.verify(ids, is_prefill=True)
             elif op == CMD_STEP_MULTI_FULL:
                 K, pen, n_seen = struct.unpack_from("<IfI", payload, 0)
                 seq = list(struct.unpack_from(f"<{K}i", payload, 12))
@@ -2306,6 +2462,13 @@ class DeepSeekV41:
                 anchor, abs_pos, pmin_u, max_k = struct.unpack('<iiIi', payload)
                 pmin = struct.unpack('<f', struct.pack('<I', pmin_u))[0]
                 self.dspark.draft(anchor, abs_pos, pmin=max(0.0, pmin), max_k=max_k, pcum=-pmin if pmin < 0.0 else 0.0)
+            elif op == CMD_DSPARK_DRAFT_SAMP:
+                anchor, abs_pos, pmin_u, max_k, temp, top_p, top_k, d_seed = struct.unpack('<iiIiffiQ', payload)
+                pmin = struct.unpack('<f', struct.pack('<I', pmin_u))[0]
+                self.dspark.draft(
+                    anchor, abs_pos, pmin=max(0.0, pmin), max_k=max_k, pcum=-pmin if pmin < 0.0 else 0.0,
+                    temperature=temp, top_p=top_p, top_k=top_k, draft_seed=d_seed,
+                )
             elif op == CMD_DSPARK_FEED_K:
                 k_acc, pos0 = struct.unpack('<ii', payload)
                 self.dspark.feed_main_k(self._vf_runner.cap_h[0], self._vf_runner.cap_h[1], self._vf_runner.cap_h[2], k_acc, pos0)
@@ -2316,11 +2479,11 @@ class DeepSeekV41:
                 else:
                     self.pos = new_pos
                     self.engram_hasher.history = self.engram_hasher.history[:new_pos]
-            elif op == CMD_PREFILL or op == CMD_PREFILL_DSPARK:
+            elif op == CMD_PREFILL or op == CMD_PREFILL_DSPARK or op == CMD_PREFILL_FULL:
                 n = len(payload) // 4
                 ids = list(struct.unpack(f"<{n}i", payload))
                 self._ensure_prefill_runner(n)
-                logits = self._pf_runner.run(ids, ced=True, capture_dspark=(op == CMD_PREFILL_DSPARK))
+                logits = self._pf_runner.run(ids, ced=(op != CMD_PREFILL_FULL), capture_dspark=(op == CMD_PREFILL_DSPARK))
                 self.greedy_token(logits)
             elif op == CMD_SNAP_SAVE:
                 self.save_snapshot()

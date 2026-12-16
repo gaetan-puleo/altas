@@ -12,26 +12,52 @@ import numpy as np
 from athena_kfd import MEM_CACHED
 
 
-def load_owners_asym(weights_dir, n_layers, n_routed, r0_ratio=0.50):
-    """Build popularity-stratified 50%/50% disjoint ownership from ds41-pop.f32 (both Strix Halos measured
-    identical at 223.6 vs 222.4 GB/s -> 0 straggler wait across EVERY popularity tier top-32..top-384!)."""
-    pop_p = os.path.join(weights_dir, "ds41-pop.f32")
+def load_owners_asym(weights_dir, n_layers, n_routed, r0_ratio=None, hot_frac=None, cold_r0_ratio=None):
+    """Build globally-optimal popularity-stratified disjoint ownership from ds41-pop.f32.
+      - Hot tier (global top `hot_frac` marginal-probability experts across all layers -> flatter layers get more
+        RAM slots, sharper layers get fewer): `r0_ratio` split (default 50/50 symmetric, env ATHENA_HOT_R0_RATIO).
+      - Cold SSD tier (global bottom `1 - hot_frac` experts): `cold_r0_ratio` split (default 50/50 symmetric,
+        env ATHENA_COLD_R0_RATIO — override via env per deployment when nodes have asymmetric NVMe speed)."""
+    if r0_ratio is None:
+        r0_ratio = float(os.environ.get("ATHENA_HOT_R0_RATIO", "0.50"))
+    if hot_frac is None:
+        hot_frac = float(os.environ.get("ATHENA_HOT_FRAC", "0.80"))
+    if cold_r0_ratio is None:
+        cold_r0_ratio = float(os.environ.get("ATHENA_COLD_R0_RATIO", "0.50"))
+    # Ownership split is independent of ATHENA_POP (the hydration/ranking map) so repacked per-rank
+    # expert stores stay valid when switching maps. Override with ATHENA_OWNERS_MAP if needed.
+    pop_name = os.environ.get("ATHENA_OWNERS_MAP", "ds41-pop.f32")
+    pop_p = os.path.join(weights_dir, pop_name)
     if os.path.isfile(pop_p):
         pop = np.fromfile(pop_p, dtype=np.float32)
         if pop.size == n_layers * n_routed:
             pop = pop.reshape(n_layers, n_routed)
+            # Normalize per layer so global ranking equalizes marginal hit probability across all 40 layers
+            row_sum = np.maximum(np.sum(pop, axis=1, keepdims=True), 1e-12)
+            p_norm = pop / row_sum
+            flat_order = np.argsort(-p_norm.reshape(-1), kind="stable")
+            n_hot_global = int(round(p_norm.size * hot_frac))
+            is_hot = np.zeros(p_norm.size, dtype=bool)
+            is_hot[flat_order[:n_hot_global]] = True
+            is_hot = is_hot.reshape(n_layers, n_routed)
             own = np.empty((n_layers, n_routed), dtype=np.int8)
             for L in range(n_layers):
                 order = np.argsort(-pop[L], kind="stable")
-                acc = 0.0
+                acc_h = 0.0; acc_c = 0.0
                 for eid in order:
-                    acc += r0_ratio
-                    if acc >= 1.0:
-                        own[L, eid] = 0
-                        acc -= 1.0
+                    if is_hot[L, eid]:
+                        acc_h += r0_ratio
+                        if acc_h >= 1.0:
+                            own[L, eid] = 0; acc_h -= 1.0
+                        else:
+                            own[L, eid] = 1
                     else:
-                        own[L, eid] = 1
-            return own, f"ds41-pop.f32 (stratified {int(round(r0_ratio * 100))}/{int(round((1 - r0_ratio) * 100))})"
+                        acc_c += cold_r0_ratio
+                        if acc_c >= 1.0:
+                            own[L, eid] = 0; acc_c -= 1.0
+                        else:
+                            own[L, eid] = 1
+            return own, f"{pop_name} (owners hot {int(round(r0_ratio*100))}/{int(round((1-r0_ratio)*100))}, cold {int(round(cold_r0_ratio*100))}/{int(round((1-cold_r0_ratio)*100))})"
     for fname in ("ds41-owners-asym.bin", "ds41-owners.bin"):
         p = os.path.join(weights_dir, fname)
         if not os.path.isfile(p):

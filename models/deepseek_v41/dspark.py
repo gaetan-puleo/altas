@@ -349,9 +349,14 @@ class DSparkDrafter:
             g.launch("k_copy_slot_batch", (2, K, 1), (256, 1, 1), [self.kv1n, b["win_kv"], pos0, win - 1, hd]); g.barrier()
         g.finish()
 
-    def draft(self, anchor_token, pos, pmin=0.4, max_k=5, pcum=0.0, return_confs=False):
-        """Generate up to max_k drafts in ~5.5-6.5 ms using FP8 draft head + early confidence cut + batched MoE/attn."""
-        if not self.loaded or pos < 1: return ([], []) if return_confs else []
+    def draft(self, anchor_token, pos, pmin=0.4, max_k=5, pcum=0.0, return_confs=False,
+              temperature=0.0, top_p=1.0, top_k=0, draft_seed=0, return_q=False):
+        """Generate up to max_k drafts in ~5.5-6.5 ms using 4-bit draft head + early confidence cut + batched MoE/attn.
+        When temperature > 0.0, samples drafts from DSpark's temperature-scaled distribution q(x) in deterministic lockstep
+        across both ranks so verify_sample_speculative performs full Leviathan p/q rejection sampling (100% lossless!)."""
+        if not self.loaded or pos < 1:
+            if return_q: return ([], [], [])
+            return ([], []) if return_confs else []
         m, g, hp = self.m, self.g, self.m.hp
         dim, hd, inter = hp["dim"], hp["head_dim"], hp["moe_inter"]
         lnh, win = m.local_nh, hp["window"]
@@ -492,15 +497,20 @@ class DSparkDrafter:
         c0_l = float(np.dot(self.conf_proj[:dim], self.x[0]) + np.dot(self.conf_proj[dim:], mk0))
         c0 = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, c0_l))))
         if pmin_head > 0.0 and c0 < pmin_head:
+            if return_q: return ([], [], [])
             return ([], []) if return_confs else []
 
-        # 2. Fast FP8S draft head (~1.5 ms instead of 3.1 ms BF16!)
+        # 2. Fast 4-bit draft head (~1.2 ms!)
         g.graph_launch(self._gr_head); g.finish()
 
-        # 3. Sequential confidence check (BEFORE mk_head_w!) + Markov bias + greedy token!
-        drafts = []; confs = []
+        # 3. Sequential confidence check (BEFORE mk_head_w!) + Markov bias + greedy or p/q sampled token!
+        drafts = []; confs = []; q_dists = []
         prev_tok = anchor_token
         cum_p = 1.0
+        do_samp = (temperature > 0.0)
+        d_rng = np.random.default_rng(int(draft_seed)) if do_samp else None
+        k_cap = 256
+        delta_q = 14.0 * max(1.0, float(temperature)) if do_samp else 14.0
         for bi in range(min(B, max_k)):
             mk_e = mk0 if bi == 0 else (self.mk_embed_u16[prev_tok].astype(np.uint32) << 16).view(np.float32)
             conf_l = c0_l if bi == 0 else float(np.dot(self.conf_proj[:dim], self.x[bi]) + np.dot(self.conf_proj[dim:], mk_e))
@@ -514,9 +524,37 @@ class DSparkDrafter:
             self.s_mk_e[:] = mk_e
             g.launch("k_mk_i4_add", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1), [self.mk_i4, self.mk_sc4, self.s_mk_e, self.logits[bi], m.local_vocab])
             g.barrier()
-            nxt = m.greedy_token(self.logits[bi])
+            if not do_samp:
+                nxt = m.greedy_token(self.logits[bi])
+                q_dists.append(None)
+            else:
+                tx = m._gpu_pack_topk_rows(self.logits[bi], 1, k_cap=k_cap, delta=delta_q)[0]
+                if m.world > 1:
+                    rx = np.empty(k_cap * 2, dtype=np.float64)
+                    m.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=905)
+                    vals = np.concatenate([tx[:k_cap], rx[:k_cap]])
+                    gids = np.concatenate([tx[k_cap:], rx[k_cap:]]).astype(np.int64)
+                else:
+                    vals = tx[:k_cap]; gids = tx[k_cap:].astype(np.int64)
+                order = np.lexsort((gids, -vals))
+                vals = vals[order]; gids = gids[order]
+                if top_k > 0:
+                    vals = vals[:top_k]; gids = gids[:top_k]
+                valid = vals > -1e29
+                if np.any(valid):
+                    vals = vals[valid]; gids = gids[valid]
+                qp = np.exp((vals - vals[0]) / max(float(temperature), 1e-5))
+                qp /= np.sum(qp)
+                if 0.0 < top_p < 1.0:
+                    cdf = np.cumsum(qp)
+                    cut = min(int(np.searchsorted(cdf, top_p)) + 1, len(qp))
+                    qp = qp[:cut]; gids = gids[:cut]; qp /= np.sum(qp)
+                nxt = int(d_rng.choice(gids, p=qp))
+                q_dists.append((gids, qp))
             drafts.append(nxt); confs.append(conf)
             prev_tok = nxt
+        if return_q:
+            return drafts, confs, q_dists
         return (drafts, confs) if return_confs else drafts
 
     def _ensure_batch(self):

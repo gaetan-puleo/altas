@@ -662,6 +662,8 @@ class PrefillRunner:
             # Symmetric 50%/50% load-balanced EP=2 MoE across ALL M_full tokens!
             flat_t = np.repeat(np.arange(M_full, dtype=np.int32), n_act)
             flat_e = top_e_all.reshape(-1)
+            if getattr(m, "_pop_accum", None) is not None:
+                np.add.at(m._pop_accum[L], flat_e, 1.0)
             flat_w = tw_all.reshape(-1)
             u_all, inv_idx, cnt_all = np.unique(flat_e, return_inverse=True, return_counts=True)
             by_w = np.argsort(-cnt_all, kind="stable")
@@ -1060,6 +1062,8 @@ class PrefillRunner:
                 flat_t = np.repeat(np.arange(M, dtype=np.int32), hp["n_act"])
                 flat_e = top_e.reshape(-1).astype(np.int32)
                 flat_w = tw.reshape(-1).astype(np.float32)
+            if getattr(m, "_pop_accum", None) is not None:
+                np.add.at(m._pop_accum[L], top_e.reshape(-1), 1.0)
 
             if m.world == 1:
                 le, lt, lw = flat_e, flat_t, flat_w

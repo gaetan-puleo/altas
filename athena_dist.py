@@ -636,10 +636,16 @@ class PeerProcess:
         py_cmd = f"{{ [ -x {shlex.quote(py)} ] && PY={shlex.quote(py)} || PY=python3; }}"
         script = os.path.join(self.root, self.script_rel)
         argv = " ".join(shlex.quote(str(a)) for a in self.args)
+        env_fwd = " ".join(
+            f"{k}={shlex.quote(v)}"
+            for k, v in sorted(os.environ.items())
+            if k.startswith("ATHENA_") and k not in ("ATHENA_PEER", "ATHENA_PEER2")
+        )
+        env_pfx = f"env {env_fwd} " if env_fwd else ""
         launch = (
             f"cd {shlex.quote(self.root)} && {py_cmd} && rm -f {shlex.quote(self.log)} {shlex.quote(self.pidfile)} && "
             f"if ss -tlnH 'sport = :{self.port}' 2>/dev/null | grep -q .; then echo 'port {self.port} already in use' >&2; exit 2; fi && "
-            f"{{ setsid $PY {shlex.quote(script)} {argv} > {shlex.quote(self.log)} 2>&1 < /dev/null & echo $! > {shlex.quote(self.pidfile)}; }}"
+            f"{{ setsid {env_pfx}$PY {shlex.quote(script)} {argv} > {shlex.quote(self.log)} 2>&1 < /dev/null & echo $! > {shlex.quote(self.pidfile)}; }}"
         )
         r = ssh_run(self.peer, launch)
         if r.returncode != 0:

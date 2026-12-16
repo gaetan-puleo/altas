@@ -249,22 +249,7 @@ class BatchDecodeRunner:
         gr = self._head_samp.get(B)
         if gr is not None:
             return gr
-        g = self.g; m = self.m; vf = self.vf; dim = m.hp["dim"]
-        eps_bits = _fbits(m.hp["norm_eps"]); rpw = 2 if B >= 3 else 1
-        g.graph_begin()
-        g.launch("k_hc_batch_pre", ((dim + 255) // 256, B, 1), (256, 1, 1), [vf.h0, vf.pre0, vf.x, dim])
-        g.barrier()
-        g.launch("k_rmsnorm", (B, 1, 1), (256, 1, 1), [vf.x, m.final_norm, vf.xn, dim, eps_bits])
-        g.barrier()
-        g.launch(f"k_head_i6_s1_t{B}", ((m.local_vocab + 4 * rpw - 1) // (4 * rpw), 1, 1), (128, 1, 1),
-                 [m.head_i6, m.head_sc6, vf.xn, vf.head_ap, m.local_vocab, dim])
-        g.barrier()
-        g.launch("k_head_thr", (B, 1, 1), (256, 1, 1),
-                 [vf.head_ap, m.head_bd6, vf.xn, vf.head_thr, m.local_vocab, dim, _fbits(14.0)])
-        g.barrier()
-        g.launch("k_head_i6_s2", ((m.local_vocab + 3) // 4, B, 1), (128, 1, 1),
-                 [m.head_w, vf.xn, vf.head_ap, m.head_bd6, vf.head_thr, vf.logits, m.local_vocab, dim])
-        gr = g.graph_end()
+        _, gr = self.vf._build_graphs(B)
         self._head_samp[B] = gr
         return gr
 
@@ -539,14 +524,10 @@ class BatchDecodeRunner:
                      [self.md_xbf, m.head_w, self.md_logits, 128, m.local_vocab, dim])
         else:
             for c0, c1 in chunks:
-                ck = c1 - c0; rpw = 2 if ck >= 3 else 1
-                g.launch(f"k_head_i6_s1_t{ck}", ((m.local_vocab + 4 * rpw - 1) // (4 * rpw), 1, 1), (128, 1, 1),
-                         [m.head_i6, m.head_sc6, self.md_xn[c0:], self.md_head_ap[c0:], m.local_vocab, dim])
-            g.barrier()
-            g.launch("k_head_thr", (N, 1, 1), (256, 1, 1), [self.md_head_ap, m.head_bd6, self.md_xn, self.md_head_thr, m.local_vocab, dim, 0])
-            g.barrier()
-            g.launch("k_head_i6_s2", ((m.local_vocab + 3) // 4, N, 1), (128, 1, 1),
-                     [m.head_w, self.md_xn, self.md_head_ap, m.head_bd6, self.md_head_thr, self.md_logits, m.local_vocab, dim])
+                ck = c1 - c0
+                kn = f"k_bf16_gemv_t{ck}" if ck >= 2 else "k_bf16_gemv_u4"
+                g.launch(kn, ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
+                         [m.head_w, self.md_xn[c0:], self.md_logits[c0:], m.local_vocab, dim])
         g.barrier()
         g.launch("k_argmax_batch", (N, 1, 1), (256, 1, 1), [self.md_logits, m.s_am_id, m.s_am_val, m.local_vocab])
         gr_head = g.graph_end()
@@ -2084,7 +2065,7 @@ class DS41ServeAdapter:
     # ---- Prefill & Decode hooks ----
     def prefill_slot(self, sid, token_ids, cached_len, req):
         from model import (
-            CMD_STEP, CMD_STEP_FULL, CMD_STEP_MULTI, CMD_REWIND,
+            CMD_STEP, CMD_STEP_FULL, CMD_STEP_MULTI, CMD_STEP_MULTI_PF, CMD_REWIND,
             CMD_PREFILL, CMD_PREFILL_DSPARK, CMD_CED_DSPARK_SEED,
             CMD_DSPARK_FEED, CMD_DSPARK_FEED_K,
         )
@@ -2193,7 +2174,7 @@ class DS41ServeAdapter:
     def step_speculative(self, sid, req):
         """B == 1 fast path: 1 DSpark + SpecPilot + Verify(K) burst (35-41 tok/s!)."""
         from model import (
-            CMD_STEP, CMD_STEP_MULTI, CMD_DSPARK_DRAFT, CMD_DSPARK_FEED, CMD_DSPARK_FEED_K, CMD_REWIND,
+            CMD_STEP, CMD_STEP_MULTI, CMD_DSPARK_DRAFT, CMD_DSPARK_DRAFT_SAMP, CMD_DSPARK_FEED, CMD_DSPARK_FEED_K, CMD_REWIND,
         )
         m = self.m
         if not (self.dspark_enabled and m.dspark is not None and m.dspark.loaded):
@@ -2221,7 +2202,8 @@ class DS41ServeAdapter:
             sl._lk = SlotLookup()
         if sl._gate is None:
             sl._gate = DraftGate()
-        drafts = []; confs = []; src = "ds"; take_lk = False
+        drafts = []; confs = []; q_dists = None; src = "ds"; take_lk = False
+        rng = self._rngs.get(req.req_id)
         if pilot.should_draft():
             s0 = time.perf_counter()
             if getattr(m, "lookup_enabled", LOOKUP_ENABLED) and lk_k > 0:
@@ -2236,16 +2218,26 @@ class DS41ServeAdapter:
                 src = "ds"
                 val_u = struct.unpack("<I", struct.pack("<f", -0.12))[0]
                 pcum_f32 = -struct.unpack("<f", struct.pack("<I", val_u))[0]
-                if m.world > 1: m.link.send_cmd(CMD_DSPARK_DRAFT, "<iiIi", nxt, m.pos - 1, val_u, max_k)
-                drafts, confs = m.dspark.draft(nxt, m.pos - 1, pmin=0.0, max_k=max_k, pcum=pcum_f32, return_confs=True)
+                if req.temperature > 0.0:
+                    d_seed = int(rng.integers(0, (1 << 63) - 1)) if rng is not None else int(np.random.randint(0, (1 << 63) - 1))
+                    if m.world > 1:
+                        m.link.send_cmd(CMD_DSPARK_DRAFT_SAMP, "<iiIiffiQ", nxt, m.pos - 1, val_u, max_k, float(req.temperature), float(req.top_p), int(req.top_k), d_seed)
+                    drafts, confs, q_dists = m.dspark.draft(
+                        nxt, m.pos - 1, pmin=0.0, max_k=max_k, pcum=pcum_f32,
+                        temperature=req.temperature, top_p=req.top_p, top_k=req.top_k, draft_seed=d_seed, return_q=True,
+                    )
+                else:
+                    if m.world > 1: m.link.send_cmd(CMD_DSPARK_DRAFT, "<iiIi", nxt, m.pos - 1, val_u, max_k)
+                    drafts, confs = m.dspark.draft(nxt, m.pos - 1, pmin=0.0, max_k=max_k, pcum=pcum_f32, return_confs=True)
                 pilot.observe_draft((time.perf_counter() - s0) * 1e3)
         rem_toks = max(0, req.max_tokens - len(req.gen_ids) - 1)
         k_use = min(len(drafts) if take_lk else pilot.choose_k(confs), rem_toks) if drafts else 0
         drafts = drafts[:k_use]; confs = confs[:k_use]
+        if q_dists is not None:
+            q_dists = q_dists[:k_use]
 
         pos0 = m.pos; _m0 = m.exp_misses; s1 = time.perf_counter()
         full_lg = (req.temperature > 0.0 or req.presence_penalty != 0.0)
-        rng = self._rngs.get(req.req_id)
         if not drafts:
             if full_lg:
                 if m.world > 1:
@@ -2273,7 +2265,7 @@ class DS41ServeAdapter:
             ver_ms = (time.perf_counter() - s1) * 1e3
             acc, nxt_pred = m.verify_sample_speculative(
                 lg_k, drafts, temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
-                presence_penalty=req.presence_penalty, seen_tokens=req.seen_set, rng=rng,
+                presence_penalty=req.presence_penalty, seen_tokens=req.seen_set, rng=rng, q_dists=q_dists,
             )
         else:
             if m.world > 1: m.link.send_cmd(CMD_STEP_MULTI, f"<{K}i", *seq)

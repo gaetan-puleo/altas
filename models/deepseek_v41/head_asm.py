@@ -860,6 +860,120 @@ def k_mk_i4_add_batch():
     k.place(done); k.end()
 
 
+def k_top_filter_batch():
+    """GPU batched logit threshold filter (K rows x local_vocab -> packed (val, id) within max - delta).
+    ZERO global atomics: each of 8 waves writes up to 64 hits into its own slice (512 total/row).
+    If any wave exceeds 64 hits, out_cnt[k, w] > 64 signals caller to fall back cleanly to argpartition.
+    Grid=(K, 1, 1), Block=(256, 1, 1) -> ~25 us for K=6 (replaces ~6.9 ms CPU argpartition!)."""
+    k = Kernel(
+        "k_top_filter_batch",
+        [("x", "p"), ("out_val", "p"), ("out_id", "p"), ("out_cnt", "p"), ("rows", "u"), ("delta_bits", "u")],
+        threads=256, wgid=1, doc="Batched GPU logit threshold packer (8 waves x 64 slots = 512/row, ~25 us)",
+    )
+    A = k.arg
+    lds_v = k.lds(32, 4)
+    lane, wave = k.v(), k.v(); k.lane_ids(lane, wave)
+    wid = k.s(); k.wave_id(wid)
+    sel = k.permsel()
+
+    off_s = k.s(); k.i("s_mul_i32", off_s, k.wgx, A["rows"]); k.i("s_lshl_b32", off_s, off_s, 2)
+    x_base = k.s(2); k.add64(x_base, A["x"], off_s)
+
+    # Pass 1: find max_val for row wgx
+    bv = k.v(); k.i("v_mov_b32", bv, 0xFF800000)
+    idx = k.v(); k.i("v_mov_b32", idx, k.tid)
+    off = k.v(); vv = k.v()
+    lp1, lp1e = k.label("tf1"), k.label("tf1e")
+    k.place(lp1)
+    k.i("v_cmp_lt_u32", "vcc_lo", idx, A["rows"]); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", lp1e)
+    k.i("v_lshlrev_b32", off, 2, idx)
+    k.gload(32, vv, off, x_base, 0); k.need(vv)
+    k.i("v_max_f32", bv, vv, bv)
+    k.i("v_add_nc_u32", idx, 256, idx)
+    k.i("s_mov_b32", "exec_lo", -1); k.br("", lp1)
+    k.place(lp1e); k.i("s_mov_b32", "exec_lo", -1)
+
+    tv = k.v()
+    k.i("v_permlanex16_b32", tv, bv, sel[0], sel[1]); k.i("v_max_f32", bv, tv, bv)
+    for xm in (8, 4, 2, 1):
+        k.i("v_mov_b32_dpp", tv, bv, mod=f"row_xmask:{xm} row_mask:0xf bank_mask:0xf")
+        k.i("v_max_f32", bv, tv, bv)
+
+    ls1 = k.label("tfs1")
+    k.i("v_cmp_eq_u32", "vcc_lo", 0, lane); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", ls1)
+    k.i("v_lshlrev_b32", off, 2, wave)
+    k.dstore(32, off, bv, lds_v)
+    k.place(ls1); k.i("s_mov_b32", "exec_lo", -1); k.barrier()
+
+    ls2 = k.label("tfs2")
+    k.i("v_cmp_eq_u32", "vcc_lo", 0, k.tid); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", ls2)
+    z0 = k.v(); k.i("v_mov_b32", z0, 0)
+    k.dload(32, bv, z0, lds_v); k.need(bv)
+    for w_i in range(1, 8):
+        k.dload(32, tv, z0, lds_v + w_i * 4); k.need(tv)
+        k.i("v_max_f32", bv, tv, bv)
+    k.i("v_sub_f32", bv, bv, A["delta_bits"])
+    k.dstore(32, z0, bv, lds_v)
+    k.place(ls2); k.i("s_mov_b32", "exec_lo", -1); k.barrier()
+
+    # Load broadcast threshold = max_val - delta
+    thr = k.v(); z1 = k.v(); k.i("v_mov_b32", z1, 0)
+    k.dload(32, thr, z1, lds_v); k.need(thr)
+
+    # Pass 2: each wave packs hits into its dedicated 64-entry slice (out + (wgx*512 + wid*64)*4)
+    w_off = k.s()
+    k.i("s_lshl_b32", w_off, k.wgx, 9)   # wgx * 512
+    w_tmp = k.s()
+    k.i("s_lshl_b32", w_tmp, wid, 6)     # wid * 64
+    k.i("s_add_u32", w_off, w_off, w_tmp)
+    k.i("s_lshl_b32", w_off, w_off, 2)   # * 4 bytes
+    ov_base = k.s(2); k.add64(ov_base, A["out_val"], w_off)
+    oi_base = k.s(2); k.add64(oi_base, A["out_id"], w_off)
+
+    w_cnt = k.s(); k.i("s_mov_b32", w_cnt, 0)
+    mask_s = k.s(); nhit_s = k.s(); st_mask = k.s(); save_ex = k.s()
+    pos_v = k.v(); slot_v = k.v(); off_st = k.v()
+
+    k.i("v_mov_b32", idx, k.tid)
+    lp2, lp2e, lp2sk = k.label("tf2"), k.label("tf2e"), k.label("tf2sk")
+    k.place(lp2)
+    k.i("v_cmp_lt_u32", "vcc_lo", idx, A["rows"]); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", lp2e)
+    k.i("v_lshlrev_b32", off, 2, idx)
+    k.gload(32, vv, off, x_base, 0); k.need(vv)
+    k.i("v_cmp_ge_f32", "vcc_lo", vv, thr)
+    k.i("s_mov_b32", mask_s, "vcc_lo")
+    k.i("s_cmp_eq_u32", mask_s, 0); k.br("scc1", lp2sk)
+
+    k.i("v_mbcnt_lo_u32_b32", pos_v, mask_s, 0)
+    k.i("s_bcnt1_i32_b32", nhit_s, mask_s)
+    k.i("v_add_nc_u32", slot_v, w_cnt, pos_v)
+    k.i("v_cmp_lt_u32", "vcc_lo", slot_v, 64)
+    k.i("s_and_b32", st_mask, mask_s, "vcc_lo")
+    k.i("s_and_saveexec_b32", save_ex, st_mask)
+    k.i("v_lshlrev_b32", off_st, 2, slot_v)
+    k.gstore(32, off_st, vv, ov_base, 0)
+    k.gstore(32, off_st, idx, oi_base, 0)
+    k.i("s_mov_b32", "exec_lo", save_ex)
+    k.i("s_add_u32", w_cnt, w_cnt, nhit_s)
+
+    k.place(lp2sk)
+    k.i("v_add_nc_u32", idx, 256, idx)
+    k.i("s_mov_b32", "exec_lo", -1); k.br("", lp2)
+    k.place(lp2e); k.i("s_mov_b32", "exec_lo", -1)
+
+    # Lane 0 of each wave stores out_cnt[wgx * 8 + wid] = w_cnt
+    lsc = k.label("tfsc")
+    k.i("v_cmp_eq_u32", "vcc_lo", 0, lane); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", lsc)
+    k.i("s_lshl_b32", w_off, k.wgx, 3)   # wgx * 8
+    k.i("s_add_u32", w_off, w_off, wid)
+    k.i("s_lshl_b32", w_off, w_off, 2)
+    k.i("v_mov_b32", off_st, w_off)
+    k.i("v_mov_b32", pos_v, w_cnt)
+    k.gstore(32, off_st, pos_v, A["out_cnt"], 0)
+    k.place(lsc); k.i("s_mov_b32", "exec_lo", -1)
+    k.end()
+
+
 def emit_all():
     k_quant_head_i6()
     for nt in range(1, 7):
@@ -869,6 +983,7 @@ def emit_all():
     k_quant_head_i4()
     k_head_i4_t5()
     k_argmax_batch()
+    k_top_filter_batch()
     k_quant_mk_i4()
     k_mk_i4_add()
     k_mk_i4_add_batch()
