@@ -302,6 +302,15 @@ class ContinuousScheduler:
             except Exception as e:
                 print(f"[scheduler] snapshot warn: {e}", file=sys.stderr, flush=True)
         self._free_slots.append(req.slot_id)
+        m_obj = getattr(self.adapter, "m", None)
+        dh = (getattr(m_obj, "exp_hits", 0) - getattr(req, "_h0", 0)) if m_obj is not None else 0
+        dm = (getattr(m_obj, "exp_misses", 0) - getattr(req, "_m0", 0)) if m_obj is not None else 0
+        print(
+            f"[serve] done pp={len(req.prompt_ids)} (cached={req.cached_tokens}, pf={req.prefill_ms:.0f}ms) "
+            f"tg={n_gen} ({n_gen / t_dc:.2f} tok/s) spec={getattr(req, '_spec_used', False)} "
+            f"temp={req.temperature} stop={len(req.stop_strs)} cache={dh}h/{dm}m",
+            file=sys.stderr, flush=True,
+        )
         req.out_q.put({
             "type": "done",
             "finish_reason": req.finish_reason,
@@ -363,6 +372,10 @@ class ContinuousScheduler:
                 req.cached_tokens = matched_len
                 req.next_tok = first_tok
                 req.t_decode0 = time.perf_counter()
+                m_obj = getattr(self.adapter, "m", None)
+                req._h0 = getattr(m_obj, "exp_hits", 0) if m_obj is not None else 0
+                req._m0 = getattr(m_obj, "exp_misses", 0) if m_obj is not None else 0
+                req._spec_used = False
 
                 # Save turn-boundary snapshot (e.g. right before <think>) into RadixPrefixCache!
                 if turn_snap is not None:
@@ -441,6 +454,7 @@ class ContinuousScheduler:
                     errored = False
                     try:
                         if can_spec:
+                            req._spec_used = True
                             emitted, nxt = self.adapter.step_speculative(req.slot_id, req)
                             for tk in emitted:
                                 if self._emit_token(req, tk):

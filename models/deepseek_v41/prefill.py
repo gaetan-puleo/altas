@@ -679,7 +679,7 @@ class PrefillRunner:
                 order = np.argsort(le, kind="stable"); le, lt, lw = le[order], lt[order], lw[order]
                 uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
                 n_all = len(lt); self.g_idx[:n_all] = lt
-                slots = m._fetch_experts_parallel(L, uniq_e.tolist())
+                slots = m._fetch_experts_parallel(L, uniq_e.tolist(), is_prefill=True)
                 ord_t = np.argsort(lt, kind="stable"); lt_s = lt[ord_t]
                 t_cnt = np.bincount(lt_s, minlength=M_full).astype(np.uint32)
                 t_cnt_i = t_cnt.astype(np.int64)
@@ -1095,7 +1095,7 @@ class PrefillRunner:
                 uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
                 n_all = len(lt)
                 self.g_idx[:n_all] = lt
-                slots = m._fetch_experts_parallel(L, uniq_e.tolist())
+                slots = m._fetch_experts_parallel(L, uniq_e.tolist(), is_prefill=True)
 
                 # Vectorized per-token reduction table (0.04 ms vs 2.1 ms Python loop!)
                 ord_t = np.argsort(lt, kind="stable")

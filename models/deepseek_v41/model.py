@@ -130,7 +130,7 @@ class DeepSeekV41:
         self.max_seq = max_seq
         if cache_gb is None:
             cache_gb = float(os.environ.get("ATHENA_CACHE_GB", "64.0"))
-        self._min_free_bytes = int(float(os.environ.get("ATHENA_MIN_FREE_GB", "10.0")) * (1024 ** 3))
+        self._min_free_bytes = int(float(os.environ.get("ATHENA_MIN_FREE_GB", "5.0")) * (1024 ** 3))
         exp_gb = 17.93 / 1024.0
         self.preload_count = int(preload_gb / exp_gb)
 
@@ -962,12 +962,43 @@ class DeepSeekV41:
             except Exception:
                 self._free_exp_slots.append(sl)
 
-    def _fetch_experts_parallel(self, L, eids):
-        """Fetch local experts for layer L: hits & in-flight prefetches are instant, cold misses read in parallel."""
+    def _cache_is_full(self):
+        if self._free_exp_slots:
+            return False
+        if len(self.exp_cache) + len(self._prefetch_futs) >= self.max_cached_experts:
+            return True
+        if self._need_new_exp_slab():
+            avail = self.gpu.mem_free_bytes() if hasattr(self.gpu, "mem_free_bytes") else None
+            _, slot_sz = self._ensure_exp_layout()
+            if avail is not None and avail < self._min_free_bytes + slot_sz * 32:
+                return True
+        return False
+
+    def _get_pf_tmp_slots(self, want):
+        """Reusable prefill-only scratch slots (max 32 = 574 MiB) so long prefills never evict hot decode experts."""
+        if not hasattr(self, "_pf_tmp_slots"):
+            self._pf_tmp_slots = []
+        cap = min(want, 32)
+        if len(self._pf_tmp_slots) < cap:
+            offs, slot_sz = self._ensure_exp_layout()
+            if not hasattr(self, "_pf_tmp_slab"):
+                self._pf_tmp_slab = self.gpu.alloc(slot_sz * 32, np.uint8, MEM_CACHED)
+                for idx in range(32):
+                    base = idx * slot_sz
+                    views = [self._pf_tmp_slab[base + a:base + b] for a, b in offs]
+                    self._pf_tmp_slots.append((*views, *(v.ctypes.data for v in views)))
+        return self._pf_tmp_slots
+
+    def _fetch_experts_parallel(self, L, eids, is_prefill=False):
+        """Fetch local experts for layer L: hits & in-flight prefetches are instant, cold misses read in parallel.
+        When is_prefill=True and the decode cache is full, cold prefill misses stream into a reusable scratch ring
+        instead of evicting hot decode experts."""
         out = [None] * len(eids)
         misses = []
         pending = []
         pinned = {(L, eid) for eid in eids}
+        pf_tmp = None
+        pf_tmp_i = 0
         for i, eid in enumerate(eids):
             key = (L, eid)
             pf = self._prefetch_futs.pop(key, None)
@@ -976,12 +1007,22 @@ class DeepSeekV41:
                 continue
             slot = self.exp_cache.get(key)
             if slot is not None:
-                self.exp_cache.move_to_end(key)
-                self._exp_freq[key] = min(self._exp_freq.get(key, 1) + 1, 8)
+                if not is_prefill:
+                    self.exp_cache.move_to_end(key)
+                    self._exp_freq[key] = min(self._exp_freq.get(key, 1) + 1, 8)
                 self.exp_hits += 1
                 out[i] = slot
             else:
                 self.exp_misses += 1
+                if is_prefill and self._cache_is_full():
+                    if pf_tmp is None:
+                        pf_tmp = self._get_pf_tmp_slots(32)
+                    if pf_tmp_i < len(pf_tmp):
+                        slot = pf_tmp[pf_tmp_i]
+                        pf_tmp_i += 1
+                        out[i] = slot
+                        misses.append((eid, slot))
+                        continue
                 slot = self._acquire_expert_slot(pinned=pinned)
                 self.exp_cache[key] = slot
                 self._exp_freq[key] = 1
