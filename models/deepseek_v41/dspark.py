@@ -201,6 +201,18 @@ class DSparkDrafter:
         self.me_s2 = g.alloc(24, np.uint64, MEM_CACHED); self._me_s2_mv = memoryview(self.me_s2).cast("B")
         self.me_x2 = g.alloc(24, np.uint64, MEM_CACHED); self._me_x2_mv = memoryview(self.me_x2).cast("B")
         self.me_y2 = g.alloc(24, np.uint64, MEM_CACHED); self._me_y2_mv = memoryview(self.me_y2).cast("B")
+        self.p8_w = g.alloc(32, np.uint64, MEM_CACHED); self._p8_w_mv = memoryview(self.p8_w).cast("B")
+        self.p8_s = g.alloc(32, np.uint64, MEM_CACHED); self._p8_s_mv = memoryview(self.p8_s).cast("B")
+        self.p8_x = g.alloc(32, np.uint64, MEM_CACHED); self._p8_x_mv = memoryview(self.p8_x).cast("B")
+        self.p8_y = g.alloc(32, np.uint64, MEM_CACHED); self._p8_y_mv = memoryview(self.p8_y).cast("B")
+        self.p8_t = g.alloc(128, np.uint32, MEM_CACHED); self._p8_t_mv = memoryview(self.p8_t).cast("B")
+        self.p8_w2 = g.alloc(16, np.uint64, MEM_CACHED); self._p8_w2_mv = memoryview(self.p8_w2).cast("B")
+        self.p8_s2 = g.alloc(16, np.uint64, MEM_CACHED); self._p8_s2_mv = memoryview(self.p8_s2).cast("B")
+        self.p8_x2 = g.alloc(16, np.uint64, MEM_CACHED); self._p8_x2_mv = memoryview(self.p8_x2).cast("B")
+        self.p8_y2 = g.alloc(16, np.uint64, MEM_CACHED); self._p8_y2_mv = memoryview(self.p8_y2).cast("B")
+        self.p8_t2 = g.alloc(64, np.uint32, MEM_CACHED); self._p8_t2_mv = memoryview(self.p8_t2).cast("B")
+        self._has_p8_me = ("k_p8_5120_t2_me" in g.kt and "k_p8_2304_t2_me" in g.kt)
+        self._seq_c = {2: (0, 1), 3: (0, 1, 2), 4: (0, 1, 2, 3)}
         self.me_rw = g.alloc(24, np.float32, MEM_CACHED); self._me_rw_mv = memoryview(self.me_rw).cast("B")
         self.tok_map = g.alloc((B, 8), np.uint32, MEM_CACHED); self._tok_map_mv = memoryview(self.tok_map).cast("B")
         self.tok_cnt = g.alloc(B, np.uint32, MEM_CACHED); self._tok_cnt_mv = memoryview(self.tok_cnt).cast("B")
@@ -515,26 +527,32 @@ class DSparkDrafter:
 
             tok_slots = [[] for _ in range(B)]
             if by_exp:
-                jobs = []; cur = 0
+                cur = 0
                 w_l = []; s_l = []; x_l = []; y_l = []
                 w2_l = []; s2_l = []; x2_l = []; y2_l = []
+                p8_by = {2: [], 3: [], 4: []}
                 rw_all = []
+                inter4 = inter * 4; dim4 = dim * 4
                 for eid in sorted(by_exp):
                     sl = b["experts"][eid]; pairs = by_exp[eid]
                     for off in range(0, len(pairs), 4):
                         ch = pairs[off:off + 4]
-                        t_c = [p[0] for p in ch]; w_c = [p[1] for p in ch]
-                        rw_all.extend(w_c)
-                        for bi, tok in enumerate(t_c): tok_slots[tok].append(cur + bi)
-                        if len(t_c) == 1:
+                        nt = len(ch)
+                        if nt == 1:
+                            tok0, w0 = ch[0]
+                            rw_all.append(w0); tok_slots[tok0].append(cur)
                             w_l.append(sl[6]); w_l.append(sl[8]); s_l.append(sl[7]); s_l.append(sl[9])
-                            xt = xn_b + t_c[0] * dim * 4
+                            xt = xn_b + tok0 * dim4
                             x_l.append(xt); x_l.append(xt)
-                            y_l.append(e1_b + cur * inter * 4); y_l.append(e3_b + cur * inter * 4)
+                            y_l.append(e1_b + cur * inter4); y_l.append(e3_b + cur * inter4)
                             w2_l.append(sl[10]); s2_l.append(sl[11])
-                            x2_l.append(ea_b + cur * inter * 4); y2_l.append(eo_b + cur * dim * 4)
-                        jobs.append((sl, t_c, cur))
-                        cur += len(ch)
+                            x2_l.append(ea_b + cur * inter4); y2_l.append(eo_b + cur * dim4)
+                        else:
+                            t_c = []
+                            for bi, (tok, wv) in enumerate(ch):
+                                t_c.append(tok); rw_all.append(wv); tok_slots[tok].append(cur + bi)
+                            p8_by[nt].append((sl, t_c, cur))
+                        cur += nt
                 n1 = len(w2_l)
                 if n1:
                     struct.pack_into(f"<{2*n1}Q", self._me_w_mv, 0, *w_l)
@@ -546,14 +564,49 @@ class DSparkDrafter:
                     struct.pack_into(f"<{n1}Q", self._me_x2_mv, 0, *x2_l)
                     struct.pack_into(f"<{n1}Q", self._me_y2_mv, 0, *y2_l)
                 struct.pack_into(f"<{cur}f", self._me_rw_mv, 0, *rw_all)
+                p8_ranges = []
+                if self._has_p8_me:
+                    o1 = 0; ot1 = 0; o2 = 0; ot2 = 0
+                    pw_l = []; ps_l = []; px_l = []; py_l = []; pt_l = []
+                    pw2_l = []; ps2_l = []; px2_l = []; py2_l = []; pt2_l = []
+                    for cnt in (2, 3, 4):
+                        jlist = p8_by[cnt]
+                        if not jlist: continue
+                        nj = len(jlist)
+                        p8_ranges.append((cnt, o1, 2 * nj, ot1, o2, nj, ot2))
+                        seq_c = self._seq_c[cnt]
+                        for sl, t_c, s0 in jlist:
+                            pw_l.append(sl[6]); pw_l.append(sl[8]); ps_l.append(sl[7]); ps_l.append(sl[9])
+                            px_l.append(xn_b); px_l.append(xn_b)
+                            py_l.append(e1_b + s0 * inter4); py_l.append(e3_b + s0 * inter4)
+                            pt_l.extend(t_c); pt_l.extend(t_c)
+                            pw2_l.append(sl[10]); ps2_l.append(sl[11])
+                            px2_l.append(ea_b + s0 * inter4); py2_l.append(eo_b + s0 * dim4)
+                            pt2_l.extend(seq_c)
+                        o1 += 2 * nj; ot1 += 2 * nj * cnt; o2 += nj; ot2 += nj * cnt
+                    if pw_l:
+                        struct.pack_into(f"<{len(pw_l)}Q", self._p8_w_mv, 0, *pw_l)
+                        struct.pack_into(f"<{len(ps_l)}Q", self._p8_s_mv, 0, *ps_l)
+                        struct.pack_into(f"<{len(px_l)}Q", self._p8_x_mv, 0, *px_l)
+                        struct.pack_into(f"<{len(py_l)}Q", self._p8_y_mv, 0, *py_l)
+                        struct.pack_into(f"<{len(pt_l)}I", self._p8_t_mv, 0, *pt_l)
+                        struct.pack_into(f"<{len(pw2_l)}Q", self._p8_w2_mv, 0, *pw2_l)
+                        struct.pack_into(f"<{len(ps2_l)}Q", self._p8_s2_mv, 0, *ps2_l)
+                        struct.pack_into(f"<{len(px2_l)}Q", self._p8_x2_mv, 0, *px2_l)
+                        struct.pack_into(f"<{len(py2_l)}Q", self._p8_y2_mv, 0, *py2_l)
+                        struct.pack_into(f"<{len(pt2_l)}I", self._p8_t2_mv, 0, *pt2_l)
                 if n1:
                     g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1),
                              [self.me_w, self.me_s, self.me_x, self.me_y, inter, dim])
-                for sl, t_c, s0 in jobs:
-                    nt = len(t_c)
-                    if nt > 1:
-                        g.launch(f"k_p8_5120_t{nt}", ((inter + 31) // 32, 1, 1), (128, 1, 1), [sl[0], sl[1], xn_b, e1_b + s0 * inter * 4, dim, inter, inter] + t_c)
-                        g.launch(f"k_p8_5120_t{nt}", ((inter + 31) // 32, 1, 1), (128, 1, 1), [sl[2], sl[3], xn_b, e3_b + s0 * inter * 4, dim, inter, inter] + t_c)
+                if p8_ranges:
+                    for cnt, r_o1, r_n1c, r_ot1, _, _, _ in p8_ranges:
+                        g.launch(f"k_p8_5120_t{cnt}_me", ((inter + 31) // 32, r_n1c, 1), (128, 1, 1),
+                                 [self.p8_w[r_o1:], self.p8_s[r_o1:], self.p8_x[r_o1:], self.p8_y[r_o1:], self.p8_t[r_ot1:], dim, inter, inter])
+                elif not self._has_p8_me:
+                    for cnt in (2, 3, 4):
+                        for sl, t_c, s0 in p8_by[cnt]:
+                            g.launch(f"k_p8_5120_t{cnt}", ((inter + 31) // 32, 1, 1), (128, 1, 1), [sl[0], sl[1], xn_b, e1_b + s0 * inter4, dim, inter, inter] + t_c)
+                            g.launch(f"k_p8_5120_t{cnt}", ((inter + 31) // 32, 1, 1), (128, 1, 1), [sl[2], sl[3], xn_b, e3_b + s0 * inter4, dim, inter, inter] + t_c)
                 g.barrier()
                 g.launch("k_swiglu_me", ((inter + 255) // 256, cur, 1), (256, 1, 1),
                          [self.eh1, self.eh3, self.eha, self.me_rw, inter, lim_b])
@@ -561,10 +614,15 @@ class DSparkDrafter:
                 if n1:
                     g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1),
                              [self.me_w2, self.me_s2, self.me_x2, self.me_y2, dim, inter])
-                for sl, t_c, s0 in jobs:
-                    nt = len(t_c)
-                    if nt > 1:
-                        g.launch(f"k_p8_2304_t{nt}", ((dim + 31) // 32, 1, 1), (128, 1, 1), [sl[4], sl[5], ea_b + s0 * inter * 4, eo_b + s0 * dim * 4, inter, dim, dim] + list(range(nt)))
+                if p8_ranges:
+                    for cnt, _, _, _, r_o2, r_n2c, r_ot2 in p8_ranges:
+                        g.launch(f"k_p8_2304_t{cnt}_me", ((dim + 31) // 32, r_n2c, 1), (128, 1, 1),
+                                 [self.p8_w2[r_o2:], self.p8_s2[r_o2:], self.p8_x2[r_o2:], self.p8_y2[r_o2:], self.p8_t2[r_ot2:], inter, dim, dim])
+                elif not self._has_p8_me:
+                    for cnt in (2, 3, 4):
+                        seq_c = list(self._seq_c[cnt])
+                        for sl, t_c, s0 in p8_by[cnt]:
+                            g.launch(f"k_p8_2304_t{cnt}", ((dim + 31) // 32, 1, 1), (128, 1, 1), [sl[4], sl[5], ea_b + s0 * inter4, eo_b + s0 * dim4, inter, dim, dim] + seq_c)
                 g.barrier()
 
             t_cnts = [len(v) for v in tok_slots]
