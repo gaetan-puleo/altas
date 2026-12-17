@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -123,6 +124,63 @@ int c_exchange_raw(int fd0, int fd1, const uint8_t *tx, uint8_t *rx,
         if (r > 0) got1 += (size_t)r;
         else if (r == 0) return -ECONNRESET;
         else if (errno != EINTR) return -errno;
+    }
+    return 0;
+}
+
+static inline int write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t r = write(fd, buf + sent, len - sent);
+        if (r > 0) sent += (size_t)r;
+        else if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        else return r < 0 ? -errno : -EPIPE;
+    }
+    return 0;
+}
+
+static inline int read_all_fd(int fd, uint8_t *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(fd, buf + got, len - got);
+        if (r > 0) got += (size_t)r;
+        else if (r == 0) return -ECONNRESET;
+        else if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        else return -errno;
+    }
+    return 0;
+}
+
+/*
+ * Direct /dev/tbstream* full-duplex exchange (1 or 2 rails, kernel busy_poll=1).
+ * Automatically chunks transfers > 128 KiB/rail in lockstep so the 1 MiB kernel RX ring
+ * can never overrun even on 100 MiB prefill all-reduces.
+ */
+int c_tbstream_exchange(int fd0, int fd1, const uint8_t *tx, uint8_t *rx,
+                        size_t n, size_t mid) {
+    const size_t CHUNK = 131072u; /* 128 KiB/rail << 1 MiB ring_size*4096 */
+    if (fd1 < 0 || mid == 0 || mid >= n) {
+        size_t off = 0;
+        while (off < n) {
+            size_t cn = n - off;
+            if (cn > CHUNK) cn = CHUNK;
+            int rc = write_all_fd(fd0, tx + off, cn);
+            if (rc != 0) return rc;
+            rc = read_all_fd(fd0, rx + off, cn);
+            if (rc != 0) return rc;
+            off += cn;
+        }
+        return 0;
+    }
+    size_t n0 = mid, n1 = n - mid;
+    size_t o0 = 0, o1 = 0;
+    while (o0 < n0 || o1 < n1) {
+        size_t c0 = n0 - o0; if (c0 > CHUNK) c0 = CHUNK;
+        size_t c1 = n1 - o1; if (c1 > CHUNK) c1 = CHUNK;
+        if (c0 > 0) { int rc = write_all_fd(fd0, tx + o0, c0); if (rc != 0) return rc; }
+        if (c1 > 0) { int rc = write_all_fd(fd1, tx + mid + o1, c1); if (rc != 0) return rc; }
+        if (c0 > 0) { int rc = read_all_fd(fd0, rx + o0, c0); if (rc != 0) return rc; o0 += c0; }
+        if (c1 > 0) { int rc = read_all_fd(fd1, rx + mid + o1, c1); if (rc != 0) return rc; o1 += c1; }
     }
     return 0;
 }

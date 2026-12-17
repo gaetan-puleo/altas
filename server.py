@@ -52,7 +52,7 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
     srv = None
     try:
         if two_machines:
-            if transport == "usb4":
+            if transport in ("usb4", "tbstream"):
                 p2 = None
             elif peer2 is not None:
                 p2 = peer2
@@ -419,8 +419,8 @@ def main():
     ap.add_argument("--peer", default=DEFAULT_PEER)
     ap.add_argument("--peer2", default=None)
     ap.add_argument("--dist-port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--transport", choices=("tcp", "usb4"), default=DEFAULT_TRANSPORT,
-                    help="bulk-data transport: 'tcp' (thunderbolt_net, default) or 'usb4' (USB4STREAM relays)")
+    ap.add_argument("--transport", choices=("tcp", "usb4", "tbstream"), default=DEFAULT_TRANSPORT,
+                    help="bulk-data transport: 'tcp' (thunderbolt_net), 'usb4' (tbrelay), or 'tbstream' (direct /dev/tbstream)")
     ap.add_argument("--dspark", action="store_true")
     ap.add_argument("--no-lookup", dest="lookup", action="store_false",
                     help="disable the n-gram lookup drafter on top of DSpark")

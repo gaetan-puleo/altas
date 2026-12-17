@@ -319,6 +319,18 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
   - Python Dijkstra chaud (`T=0.0`, 117 tok) : **`54,97 tok/s` wall (`2,129 s`)** (`K=6` : `5,87 tok/step` → **`63,2 tok/s` sur les steps `K=6`**), reproductible `54,84 / 54,97 tok/s`.
   - Suite 3 domaines `T=1.0` : froid **`20,90 tok/s`** (`t_draft = 4,92 ms`), chaud **`25,98 tok/s`** (même avec 464 misses) ; `eval_top1_local.py` free-run **`32,02 tok/s`** moy. (`py_code` **`39,61 tok/s`** avec misses).
 
+#### 3.5.11 Transport direct `--transport tbstream` (`/dev/tbstream{0,1}` sans `tbrelay`) & audit du plafond matériel (100 % lossless)
+- **Accès direct `/dev/tbstream{0,1}` (`athena_fast.c`, `athena_dist.py`, `server.py`, `model.py`, `tests/test_dist.py`)** :
+  - `c_tbstream_exchange` (chunking lockstep `128 KiB/rail` pour ne jamais saturer le ring RX 1 MiB sur les all-reduces de préfill), `_RawCharFD` (lecture/écriture zéro-copie via `np.frombuffer` supportant les `memoryview` read-only Engram), `TBSTREAM_STRIPE_MIN=256`, `busy_poll=1`, `throttling=0`, `root:<user> 0660`, persisté dans `/usr/local/sbin/usb4stream-rails.sh` sur `leader` et `peer` (backup `.bak` conservé, `tbrelay` désactivé).
+  - Microbench `tests/test_dist.py --transport tbstream` : `10 KB BF16` **`29 µs`**, `20 KB F32` **`30 µs`**, `256 KB` **`179 µs`** (`1,46 GB/s`/dir), `4 MB` **`1,995 ms`** (`2,10 GB/s`/dir = `4,20 GB/s` full-duplex), **`0 %` CPU idle** sur les deux nœuds (`vmstat`).
+- **Résultats unprofiled (100 % bit-exact `191/192` TF Top-1, `64/64` exact prefix)** :
+  - Latences `verify` chaudes : **`t_ver[2..6] = 53,2 / 59,6 / 67,8 / 80,8 / 85,8 ms`** ; `t_draft = 4,72–5,20 ms`.
+  - Python Dijkstra chaud (`T=0.0`, 117 tok) : **`55,92 tok/s` wall (`2,092 s`)** (`55,72–55,92 tok/s` reproductible, 0 miss).
+  - Suite 3 domaines `bench_ds_ab.py` (`T=1.0`) : froid **`21,08 tok/s`** (`t_draft = 4,77 ms`), chaud **`27,03 tok/s`** (`t_draft = 4,72 ms`, vs `25,98` sous `usb4`) ; `T=0.0` : froid **`17,58`**, chaud **`29,69 tok/s`** ; `eval_top1_local.py` free-run **`33,45 tok/s`** moy. (`py_code` **`41,62 tok/s`**).
+- **Profil exact `verify(K=6)` (`83–85 ms`) & test réfutant sur la réplication d'experts chauds** :
+  - Décomposition mesurée à 0 miss : `gpu_ar2` (MoE + shared FFN) **`46,5 ms`** vs **`46,0 ms` de plafond théorique LPDDR5X (`208,5 / 212 GB/s`, 98,3 % de saturation matérielle !)** ; `gpu_ar1` (40 couches attention) **`19,4 ms`** (`151 GB/s` effectif) ; `ffn_sh` (`gr3_gate`) **`3,1 ms`** ; `net_ar1` **`2,2–2,7 ms`** ; `net_ar2` **`6,4–7,4 ms`** (`1,1 ms` filaire + asymétrie MoE strict-owner) ; `engram` **`1,9–2,3 ms`** ; `head` **`1,5–1,8 ms`**.
+  - Test réfutant `ATHENA_REPLICA_TOP_K=12` (réplication top-12/couche = 4,2 GiB/rang pour équilibrer `net_ar2`) : **rejeté** — fait tomber la parité Top-1 (`191/192 → 188/192`, changement d'ordre de réduction BF16 entre rangs) et augmente les misses de `+21 % à +122 %` sur les 3 domaines (`T=1.0` chaud `27,03 → 24,33 tok/s`, `eval_top1` `33,45 → 28,80 tok/s`). La partition stricte disjointe (`100 %` des `208 GiB` dédiés à des experts uniques) reste strictement optimale.
+
 ---
 
 ## 4. Papiers DeepSeek-V4 / V4.1 / CED / Engram / DSpark

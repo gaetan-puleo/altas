@@ -3352,8 +3352,8 @@ def main():
     ap.add_argument("--peer", default=DEFAULT_PEER)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--dual", action="store_true")
-    ap.add_argument("--transport", choices=("tcp", "usb4"), default=DEFAULT_TRANSPORT,
-                    help="bulk-data transport: 'tcp' (thunderbolt_net, default) or 'usb4' (USB4STREAM relays)")
+    ap.add_argument("--transport", choices=("tcp", "usb4", "tbstream"), default=DEFAULT_TRANSPORT,
+                    help="bulk-data transport: 'tcp' (thunderbolt_net), 'usb4' (tbrelay), or 'tbstream' (direct /dev/tbstream)")
     ap.add_argument("--preload-gb", type=float, default=0.0, help="GiB of popular experts to preload per machine")
     ap.add_argument("--cache-gb", type=float, default=None, help="max GiB of routed experts cached per machine (default: ATHENA_CACHE_GB or 64)")
     ap.add_argument("--prompt", default="The capital of France is")
@@ -3387,7 +3387,7 @@ def main():
 
     # 2-machine leader mode
     if a.two_machines:
-        peer2 = None if a.transport == "usb4" else detect_second_cable()
+        peer2 = None if a.transport in ("usb4", "tbstream") else detect_second_cable()
         fargs = ["--rank", "1", "--port", str(a.port), "--preload-gb", str(a.preload_gb),
                  "--weights", a.weights, "--transport", a.transport]
         if a.cache_gb is not None:

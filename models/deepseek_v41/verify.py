@@ -775,7 +775,8 @@ class VerifyRunner:
 
         if os.environ.get("ATHENA_PROFILE") == "1":
             profile = True
-        T = {"engram": 0.0, "read": 0.0, "attn": 0.0, "comp_idx": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0, "gpu_wait": 0.0, "net": 0.0, "head": 0.0}
+        T = {"engram": 0.0, "read": 0.0, "attn": 0.0, "comp_idx": 0.0, "ffn_sh": 0.0, "moe": 0.0,
+             "allred": 0.0, "gpu_ar1": 0.0, "net_ar1": 0.0, "gpu_ar2": 0.0, "net_ar2": 0.0, "head": 0.0}
         eng_all = [m.engram_hasher.step(tid) for tid in token_ids]
         if not hasattr(m, "_eng_layers"):
             m._eng_layers = [Li for Li, di in enumerate(m.layers) if di["has_engram"]]
@@ -1060,9 +1061,9 @@ class VerifyRunner:
             if m.world > 1:
                 g.finish()
                 tg = time.perf_counter()
-                T["gpu_wait"] += tg - t0
+                T["gpu_ar1"] += tg - t0
                 m.link.exchange_raw(tx_ar, rx_ar)
-                T["net"] += time.perf_counter() - tg
+                T["net_ar1"] += time.perf_counter() - tg
             else:
                 g.barrier()
             T["allred"] += time.perf_counter() - t0
@@ -1322,9 +1323,9 @@ class VerifyRunner:
             if m.world > 1:
                 g.finish()
                 tg = time.perf_counter()
-                T["gpu_wait"] += tg - t0
+                T["gpu_ar2"] += tg - t0
                 m.link.exchange_raw(tx_ar, rx_ar)
-                T["net"] += time.perf_counter() - tg
+                T["net_ar2"] += time.perf_counter() - tg
             T["allred"] += time.perf_counter() - t0
 
             g.graph_launch(gr4)

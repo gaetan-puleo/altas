@@ -18,6 +18,7 @@ import concurrent.futures, ctypes, os, shlex, socket, struct, subprocess, sys, t
 import numpy as np
 
 _FAST_EXCHANGE = None
+_FAST_TBSTREAM = None
 try:
     _fast_so = os.path.join(os.path.dirname(os.path.realpath(__file__)), "build", "libathena_fast.so")
     if os.path.isfile(_fast_so) and os.environ.get("ATHENA_C_FAST", "1") != "0":
@@ -27,8 +28,14 @@ try:
                         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, ctypes.c_double]
         _fx.restype = ctypes.c_int
         _FAST_EXCHANGE = _fx
+        _ft = _flib.c_tbstream_exchange
+        _ft.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_size_t, ctypes.c_size_t]
+        _ft.restype = ctypes.c_int
+        _FAST_TBSTREAM = _ft
 except Exception:
     _FAST_EXCHANGE = None
+    _FAST_TBSTREAM = None
 
 DEFAULT_PORT = int(os.environ.get("ATHENA_DIST_PORT", "7741"))
 DEFAULT_PEER = os.environ.get("ATHENA_PEER", "<ip>")
@@ -42,6 +49,9 @@ DEFAULT_TRANSPORT = os.environ.get("ATHENA_TRANSPORT", "tcp")
 USB4_SOCK0 = os.environ.get("ATHENA_USB4_SOCK0", "/tmp/tbrelay.sock")    # rail 0 (tbrelay channel 0)
 USB4_SOCK1 = os.environ.get("ATHENA_USB4_SOCK1", "/tmp/tbrelay1.sock")   # rail 1 (optional 2nd cable)
 USB4_RAILS = os.environ.get("ATHENA_USB4_RAILS")                        # "1" or "2"; auto when unset
+TBSTREAM_DEV0 = os.environ.get("ATHENA_TBSTREAM0", "/dev/tbstream1")    # direct USB4STREAM rail 0 (cable 1)
+TBSTREAM_DEV1 = os.environ.get("ATHENA_TBSTREAM1", "/dev/tbstream0")    # direct USB4STREAM rail 1 (cable 0)
+TBSTREAM_STRIPE_MIN = int(os.environ.get("ATHENA_TBSTREAM_STRIPE_MIN", "256"))
 
 SO_BUSY_POLL = 46          # Linux SOL_SOCKET option (cuts direct Thunderbolt RTT from ~240 us to ~40 us)
 TCP_QUICKACK = 12          # Linux IPPROTO_TCP option
@@ -70,6 +80,60 @@ def usb4_rails():
 
 def usb4_available():
     return usb4_rails() > 0
+
+
+def tbstream_rails():
+    """Number of direct /dev/tbstream* character devices available (1 or 2, or 0)."""
+    forced = USB4_RAILS
+    if forced in ("1", "2"):
+        return int(forced)
+    if not os.path.exists(TBSTREAM_DEV0):
+        return 0
+    return 2 if os.path.exists(TBSTREAM_DEV1) else 1
+
+
+class _RawCharFD:
+    """Minimal socket-like adapter over a direct /dev/tbstream* character device FD."""
+    family = -1
+
+    def __init__(self, path):
+        self._fd = os.open(path, os.O_RDWR)
+        self._to = None
+
+    def fileno(self):
+        return self._fd
+
+    def settimeout(self, t):
+        self._to = t
+
+    def gettimeout(self):
+        return self._to
+
+    def setsockopt(self, *args):
+        pass
+
+    def sendall(self, data):
+        mv = memoryview(data).cast("B")
+        n = len(mv); sent = 0
+        while sent < n:
+            r = os.write(self._fd, mv[sent:])
+            if r <= 0:
+                raise ConnectionError("athena_dist: tbstream write closed")
+            sent += r
+
+    def recv_into(self, mv, nbytes=0, flags=0):
+        want = len(mv) if nbytes == 0 else min(len(mv), nbytes)
+        b = os.read(self._fd, want)
+        if not b:
+            return 0
+        mv[:len(b)] = b
+        return len(b)
+
+    def close(self):
+        if self._fd >= 0:
+            try: os.close(self._fd)
+            except OSError: pass
+            self._fd = -1
 
 
 def _connect_unix(path, timeout):
@@ -203,6 +267,7 @@ class Link:
                 s.settimeout(timeout)
         self._fd0 = self.data[0].fileno() if len(self.data) >= 1 else -1
         self._fd1 = self.data[1].fileno() if len(self.data) >= 2 else -1
+        self._is_tbstream = bool(self.data and isinstance(self.data[0], _RawCharFD))
         self._data_timeout = float(timeout) if timeout is not None else 0.0
 
     @property
@@ -231,6 +296,20 @@ class Link:
         return data
 
     @classmethod
+    def _tbstream_data(cls, rails):
+        """Open direct /dev/tbstream* character devices (zero tbrelay hops, ~5-27 us RTT!)."""
+        if rails <= 0:
+            raise ConnectionError(f"athena_dist: tbstream transport requested but {TBSTREAM_DEV0} is missing")
+        data = [_RawCharFD(TBSTREAM_DEV0)]
+        if rails >= 2:
+            try:
+                data.append(_RawCharFD(TBSTREAM_DEV1))
+            except Exception:
+                data[0].close()
+                raise
+        return data
+
+    @classmethod
     def _usb4_rail_barrier(cls, data):
         """End-to-end 4-byte ping on every USB4 data rail after CMD_READY so relays are guaranteed bridged."""
         for idx, s in enumerate(data):
@@ -253,7 +332,7 @@ class Link:
             srv.settimeout(timeout)
             srv.bind((host, port))
             srv.listen(8)
-            need = {0} if transport == "usb4" else ({0, 1, 2} if dual else {0, 1})
+            need = {0} if transport in ("usb4", "tbstream") else ({0, 1, 2} if dual else {0, 1})
             deadline = time.monotonic() + timeout
             while len(roles) < len(need):
                 rem = deadline - time.monotonic()
@@ -275,8 +354,8 @@ class Link:
                     continue
                 roles[hdr[4]] = conn
             ctrl = roles[0]
-            if transport == "usb4":
-                data = cls._usb4_data(usb4_rails(), timeout)
+            if transport in ("usb4", "tbstream"):
+                data = cls._tbstream_data(tbstream_rails()) if transport == "tbstream" else cls._usb4_data(usb4_rails(), timeout)
                 # 2-way CMD_READY handshake + end-to-end rail ping before any tensor traffic.
                 ctrl.settimeout(timeout)
                 _send_frame(ctrl, CMD_READY, memoryview(struct.pack("<B", len(data))))
@@ -284,8 +363,7 @@ class Link:
                 peer_rails = rbuf[0] if len(rbuf) >= 1 else len(data)
                 if peer_rails != len(data):
                     raise ConnectionError(
-                        f"athena_dist: USB4 rail count mismatch (follower={len(data)}, leader={peer_rails}); "
-                        f"ensure ds41-relays runs with matching cables on both machines"
+                        f"athena_dist: {transport} rail count mismatch (follower={len(data)}, leader={peer_rails})"
                     )
                 cls._usb4_rail_barrier(data)
             else:
@@ -322,8 +400,8 @@ class Link:
         ctrl = _dial(peer, 0)
         data = []
         try:
-            if transport == "usb4":
-                data = cls._usb4_data(usb4_rails(), timeout)
+            if transport in ("usb4", "tbstream"):
+                data = cls._tbstream_data(tbstream_rails()) if transport == "tbstream" else cls._usb4_data(usb4_rails(), timeout)
                 # 2-way CMD_READY handshake + end-to-end rail ping before any tensor traffic.
                 ctrl.settimeout(timeout)
                 _, rbuf = _recv_frame(ctrl, expected_tag=CMD_READY, spin=False)
@@ -331,8 +409,7 @@ class Link:
                 _send_frame(ctrl, CMD_READY, memoryview(struct.pack("<B", len(data))))
                 if peer_rails != len(data):
                     raise ConnectionError(
-                        f"athena_dist: USB4 rail count mismatch (leader={len(data)}, follower={peer_rails}); "
-                        f"ensure ds41-relays runs with matching cables on both machines"
+                        f"athena_dist: {transport} rail count mismatch (leader={len(data)}, follower={peer_rails})"
                     )
                 cls._usb4_rail_barrier(data)
             else:
@@ -428,17 +505,29 @@ class Link:
 
     # ---- raw full-duplex exchange (auto-striped across 2 cables when >= 8 KiB) -----------
     def exchange_raw(self, tx_mv, rx_mv):
-        """Zero-header fixed-size full-duplex exchange (1 cable < 8 KiB, 2 cables >= 8 KiB).
-        Uses GIL-free interleaved C fastpath when libathena_fast.so is built; pure-Python fallback otherwise."""
+        """Zero-header fixed-size full-duplex exchange.
+        Uses direct /dev/tbstream* C fastpath (~5-27 us RTT, 128 KiB chunked) when transport='tbstream',
+        GIL-free C socket fastpath when libathena_fast.so is built, or pure-Python fallback."""
         n = len(tx_mv)
         if len(rx_mv) != n:
             raise ValueError(f"athena_dist: exchange_raw size mismatch ({n} != {len(rx_mv)})")
+        if self._is_tbstream:
+            if _FAST_TBSTREAM is None:
+                raise RuntimeError("athena_dist: tbstream transport requires build/libathena_fast.so")
+            use2 = (self._fd1 >= 0 and n >= TBSTREAM_STRIPE_MIN)
+            mid = ((n // 2) & ~63) if use2 else 0
+            tx_a = np.frombuffer(tx_mv, dtype=np.uint8)
+            rx_a = np.frombuffer(rx_mv, dtype=np.uint8)
+            rc = _FAST_TBSTREAM(self._fd0, self._fd1 if use2 else -1, tx_a.ctypes.data, rx_a.ctypes.data, n, mid)
+            if rc != 0:
+                raise ConnectionError(f"athena_dist: c_tbstream_exchange failed (rc={rc})")
+            return
         if _FAST_EXCHANGE is not None and self._fd0 >= 0 and n < SPLIT_MIN_BYTES * 2:
             use2 = (self._fd1 >= 0 and n >= STRIPE_MIN_BYTES)
             mid = ((n // 2) & ~63) if use2 else 0
-            tx_p = ctypes.addressof(ctypes.c_char.from_buffer(tx_mv))
-            rx_p = ctypes.addressof(ctypes.c_char.from_buffer(rx_mv))
-            rc = _FAST_EXCHANGE(self._fd0, self._fd1 if use2 else -1, tx_p, rx_p, n, mid,
+            tx_a = np.frombuffer(tx_mv, dtype=np.uint8)
+            rx_a = np.frombuffer(rx_mv, dtype=np.uint8)
+            rc = _FAST_EXCHANGE(self._fd0, self._fd1 if use2 else -1, tx_a.ctypes.data, rx_a.ctypes.data, n, mid,
                                 1 if self.spin else 0, self._data_timeout)
             if rc == 0:
                 return
@@ -504,6 +593,16 @@ class Link:
         n = len(tx_mv)
         if len(rx_mv) != n:
             raise ValueError(f"athena_dist: exchange_bytes size mismatch ({n} != {len(rx_mv)})")
+        if self._is_tbstream:
+            th = bytearray(_HDR.pack(_MAGIC, tag, n))
+            rh = bytearray(12)
+            self.exchange_raw(memoryview(th), memoryview(rh))
+            magic, rtag, rn = _HDR.unpack(rh)
+            if magic != _MAGIC or rtag != tag or rn != n:
+                raise ValueError(f"athena_dist: tbstream bad frame (magic={magic:#x} tag={rtag}!={tag} len={rn}!={n})")
+            if n > 0:
+                self.exchange_raw(tx_mv, rx_mv)
+            return
         # Zero-thread fast path: <= 128 KiB per socket fits in kernel buffers without blocking!
         if len(self.data) >= 2 and n >= STRIPE_MIN_BYTES and n < SPLIT_MIN_BYTES * 2:
             mid = (n // 2) & ~63

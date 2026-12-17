@@ -106,13 +106,13 @@ def main():
     ap.add_argument("--peer2", default=None)
     ap.add_argument("--dual", action="store_true")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--transport", choices=("tcp", "usb4"), default=DEFAULT_TRANSPORT)
+    ap.add_argument("--transport", choices=("tcp", "usb4", "tbstream"), default=DEFAULT_TRANSPORT)
     a = ap.parse_args()
     if a.rank == 1:
         run_follower(a.port, a.dual, a.transport)
     else:
-        # For usb4 the relay rails decide the cable count; for tcp the 2nd cable is probed by IP.
-        p2 = None if a.transport == "usb4" else (a.peer2 if a.peer2 is not None else detect_second_cable())
+        # For usb4/tbstream the Thunderbolt stream rails decide the cable count; for tcp the 2nd cable is probed by IP.
+        p2 = None if a.transport in ("usb4", "tbstream") else (a.peer2 if a.peer2 is not None else detect_second_cable())
         run_leader(a.peer, p2, a.port, a.transport)
 
 
