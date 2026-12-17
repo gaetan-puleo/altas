@@ -236,16 +236,16 @@ class PrefillRunner:
         if n_all > self._max_te:
             g.finish()
             new_te = n_all + 256
-            for nm in ("e_x_bf", "e_h1", "e_h3", "e_ha", "e_ha_bf", "e_out", "g_idx"):
+            for nm in ("e_x_bf", "e_h1", "e_h3", "e_ha_bf", "e_out", "g_idx"):
                 old = getattr(self, nm)
-                if old in self._base_bufs: self._base_bufs.remove(old)
+                self._base_bufs = [x for x in self._base_bufs if x is not old]
                 g.free(old)
             def _ra(sh, dt):
                 a = g.alloc(sh, dt, MEM_CACHED); self._base_bufs.append(a); return a
             self.e_x_bf = _ra((new_te, dim), np.uint16)
             self.e_h1 = _ra((new_te, inter), np.float32)
             self.e_h3 = _ra((new_te, inter), np.float32)
-            self.e_ha = _ra((new_te, inter), np.float32)
+            self.e_ha = self.e_h1
             self.e_ha_bf = _ra((new_te, inter), np.uint16)
             self.e_out = _ra((new_te, dim), np.float32)
             self.g_idx = _ra(new_te + 64, np.int32)

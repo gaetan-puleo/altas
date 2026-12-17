@@ -896,9 +896,9 @@ class DSparkDrafter:
         m, g, hp = self.m, self.g, self.m.hp
         dim, hd, inter, hc = hp["dim"], hp["head_dim"], hp["moe_inter"], hp["hc"]
         lnh, log_, ol, ql = m.local_nh, m.local_og, hp["o_lora"], hp["q_lora"]
-        MAX_B = 32
-        MAX_N = MAX_B * self.block_size  # 160
-        MS = MAX_N * self.top_k          # 480
+        MAX_B = 64
+        MAX_N = MAX_B * self.block_size  # 320
+        MS = MAX_N * self.top_k          # 960
 
         self.b_h0 = g.alloc((MAX_N, hc, dim), np.float32, MEM_CACHED)
         self.b_h1 = g.alloc((MAX_N, hc, dim), np.float32, MEM_CACHED)
@@ -910,8 +910,8 @@ class DSparkDrafter:
         self.b_hc_part = g.alloc((MAX_N, 24, 8), np.float32, MEM_CACHED)
         self.b_x = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
         self.b_xn = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
-        self.b_xn_hd = g.alloc((64, dim), np.float32, MEM_CACHED)
-        self.b_xbf = g.alloc(max(256 * dim, MAX_N * lnh * hd), np.uint16, MEM_CACHED)
+        self.b_xn_hd = g.alloc((192, dim), np.float32, MEM_CACHED)
+        self.b_xbf = g.alloc(max(320 * dim, MAX_N * lnh * hd), np.uint16, MEM_CACHED)
         self.b_ao_bf = g.alloc((MAX_N, lnh * hd), np.uint16, MEM_CACHED)
         self.b_qr = g.alloc((MAX_N, ql), np.float32, MEM_CACHED)
         self.b_qrn = g.alloc((MAX_N, ql), np.float32, MEM_CACHED)
@@ -921,7 +921,7 @@ class DSparkDrafter:
         self.b_ao = g.alloc((MAX_N, lnh, hd), np.float32, MEM_CACHED)
         self.b_woa = g.alloc((MAX_N, log_, ol), np.float32, MEM_CACHED)
         self.b_sub = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
-        self.b_gate = g.alloc((max(256, MAX_N), self.n_experts), np.float32, MEM_CACHED)
+        self.b_gate = g.alloc((max(320, MAX_N), self.n_experts), np.float32, MEM_CACHED)
         self.b_sh1 = g.alloc((MAX_N, m.local_inter), np.float32, MEM_CACHED)
         self.b_sh3 = g.alloc((MAX_N, m.local_inter), np.float32, MEM_CACHED)
         self.b_sha = g.alloc((MAX_N, m.local_inter), np.float32, MEM_CACHED)
@@ -975,8 +975,8 @@ class DSparkDrafter:
         self.b_wm_c2 = g.alloc(MS, np.uint64, MEM_CACHED)
         self.b_wm_m2 = g.alloc(MS, np.uint32, MEM_CACHED)
 
-        # Position-packed draft head (<= 64 active rows!) + batched Markov + batched feed_main buffers
-        self.b_logits = g.alloc((64, m.local_vocab), np.float32, MEM_CACHED)
+        # Position-packed draft head (<= 192 active rows!) + batched Markov + batched feed_main buffers
+        self.b_logits = g.alloc((192, m.local_vocab), np.float32, MEM_CACHED)
         self.b_mk_e = g.alloc((MAX_B, 256), np.float32, MEM_CACHED)
         self.b_mk_ridx = g.alloc(MAX_B, np.uint32, MEM_CACHED)
         self.b_fm0 = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
@@ -1440,8 +1440,8 @@ class DSparkDrafter:
             return (empty_d, [[] for _ in range(B_s)]) if do_samp else empty_d
 
         dk_use = min(BLK, max(1, int(draft_k)))
-        if B_s * dk_use > 64:
-            dk_use = max(1, 64 // B_s)
+        if B_s * dk_use > 192:
+            dk_use = max(1, 192 // B_s)
         n_el = len(eligible)
         n_hd = n_el * dk_use
         hd_slot_ei = {b: ei for ei, b in enumerate(eligible)}
@@ -1456,7 +1456,7 @@ class DSparkDrafter:
                          [self.head_i4, self.head_sc4, self.b_xn_hd[c0_h:], self.b_logits[c0_h:], m.local_vocab, dim])
         else:
             g.launch("k_f32_to_bf16", ((n_hd * dim + 511) // 512, 1, 1), (256, 1, 1), [self.b_xn_hd, self.b_xbf, n_hd * dim]); g.barrier()
-            g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, 1, 1), (256, 1, 1),
+            g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, (n_hd + 127) // 128, 1), (256, 1, 1),
                      [self.b_xbf, m.head_w, self.b_logits, n_hd, m.local_vocab, dim])
         g.barrier()
         if _sp:

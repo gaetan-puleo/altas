@@ -952,7 +952,7 @@ int32_t c_medium_moe_prep(
         out_meta[0] = 0; out_meta[1] = 0; out_meta[2] = 0;
         return 0;
     }
-    float slot_w[512];
+    float slot_w[2048];
     for (int32_t ti = 0; ti < N; ti++) {
         int32_t base = ti * n_act;
         for (int32_t ki = 0; ki < n_act; ki++) {
@@ -1045,20 +1045,25 @@ void c_medium_moe_pack_wave(
         } else if (cnt <= 4) {
             p8_idx[cnt][p8_cnt[cnt]++] = i;
         } else {
-            uint32_t j2 = 2u * (b_nw + nw);
-            uint32_t j1 = b_nw + nw;
-            uint64_t xp = b->va_ex_bf + (uint64_t)s0 * dim2;
-            b->wm_a[j2] = xp; b->wm_a[j2 + 1u] = xp;
-            b->wm_w[j2] = sl[0]; b->wm_w[j2 + 1u] = sl[2];
-            b->wm_s[j2] = sl[1]; b->wm_s[j2 + 1u] = sl[3];
-            b->wm_c[j2] = b->va_eh1 + (uint64_t)s0 * inter4;
-            b->wm_c[j2 + 1u] = b->va_eh3 + (uint64_t)s0 * inter4;
-            b->wm_m[j2] = (uint32_t)cnt; b->wm_m[j2 + 1u] = (uint32_t)cnt;
-            b->wm_a2[j1] = b->va_eha_bf + (uint64_t)s0 * inter2;
-            b->wm_w2[j1] = sl[4]; b->wm_s2[j1] = sl[5];
-            b->wm_c2[j1] = b->va_eo + (uint64_t)s0 * dim4;
-            b->wm_m2[j1] = (uint32_t)cnt;
-            nw++;
+            for (int32_t off = 0; off < cnt; off += 64) {
+                int32_t chunk = cnt - off;
+                if (chunk > 64) chunk = 64;
+                uint32_t s_cur = s0 + (uint32_t)off;
+                uint32_t j2 = 2u * (b_nw + nw);
+                uint32_t j1 = b_nw + nw;
+                uint64_t xp = b->va_ex_bf + (uint64_t)s_cur * dim2;
+                b->wm_a[j2] = xp; b->wm_a[j2 + 1u] = xp;
+                b->wm_w[j2] = sl[0]; b->wm_w[j2 + 1u] = sl[2];
+                b->wm_s[j2] = sl[1]; b->wm_s[j2 + 1u] = sl[3];
+                b->wm_c[j2] = b->va_eh1 + (uint64_t)s_cur * inter4;
+                b->wm_c[j2 + 1u] = b->va_eh3 + (uint64_t)s_cur * inter4;
+                b->wm_m[j2] = (uint32_t)chunk; b->wm_m[j2 + 1u] = (uint32_t)chunk;
+                b->wm_a2[j1] = b->va_eha_bf + (uint64_t)s_cur * inter2;
+                b->wm_w2[j1] = sl[4]; b->wm_s2[j1] = sl[5];
+                b->wm_c2[j1] = b->va_eo + (uint64_t)s_cur * dim4;
+                b->wm_m2[j1] = (uint32_t)chunk;
+                nw++;
+            }
         }
     }
 
@@ -1277,11 +1282,11 @@ int c_dspark_batch_moe(
     uint64_t va_gidx, uint64_t va_sub, uint64_t va_tmap, uint64_t va_tw, uint64_t va_tcnt,
     uint64_t va_tx_bf
 ) {
-    if (N <= 0 || N > 160 || n_exp <= 0 || n_exp > 256 || top_k <= 0 || top_k > 6) return -1;
+    if (N <= 0 || N > 320 || n_exp <= 0 || n_exp > 256 || top_k <= 0 || top_k > 6) return -1;
     uint16_t cnt[256];
     memset(cnt, 0, (size_t)n_exp * sizeof(uint16_t));
-    int32_t top_e[160 * 6];
-    float   top_w[160 * 6];
+    int32_t top_e[320 * 6];
+    float   top_w[320 * 6];
 
     for (int32_t ti = 0; ti < N; ti++) {
         const float *gr = gate + (size_t)ti * (size_t)n_exp;
@@ -1318,7 +1323,7 @@ int c_dspark_batch_moe(
     /* Group owned experts in ascending eid order, splitting any cnt > 64 into <=64 WMMA chunks */
     int32_t n_all = 0;
     uint16_t cur[256];
-    int32_t ch_eid[384], ch_st[384], ch_ct[384];
+    int32_t ch_eid[512], ch_st[512], ch_ct[512];
     int32_t n_ch = 0, has_wmma = 0;
     for (int32_t e = 0; e < n_exp; e++) {
         uint16_t c = cnt[e];
@@ -1349,7 +1354,7 @@ int c_dspark_batch_moe(
         return 0;
     }
 
-    float slot_w[512];
+    float slot_w[2048];
     for (int32_t ti = 0; ti < N; ti++) {
         int32_t base = ti * top_k;
         for (int32_t k = 0; k < top_k; k++) {
@@ -1368,7 +1373,7 @@ int c_dspark_batch_moe(
         tok_w[(size_t)ti * 8u + k] = slot_w[s];
     }
 
-    uint64_t ch_ptrs[384 * 6];
+    uint64_t ch_ptrs[512 * 6];
     for (int32_t ci = 0; ci < n_ch; ci++) {
         const uint64_t *src = slot_ptrs + (size_t)ch_eid[ci] * 6u;
         uint64_t *dst = ch_ptrs + (size_t)ci * 6u;

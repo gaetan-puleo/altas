@@ -367,11 +367,11 @@ class BatchDecodeRunner:
 
 
     def _ensure_medium(self):
-        """Allocate ZERO-COPY PM4-Graph buffers for N_tot = 2..64 (fast B=7..64 undrafted & B=2..16 DSpark verify!)."""
+        """Allocate ZERO-COPY PM4-Graph buffers for N_tot = 2..192 (B=7..64 undrafted & B=2..64 Batched DSpark verify!)."""
         if getattr(self, "_med_ready", False):
             return
         m = self.m; g = self.g; hp = m.hp
-        M = 64
+        M = 192
         dim, hd, inter, hc = hp["dim"], hp["head_dim"], hp["moe_inter"], hp["hc"]
         lnh, log_, ol, ql = m.local_nh, m.local_og, hp["o_lora"], hp["q_lora"]
         n_act = hp["n_act"]
@@ -398,7 +398,7 @@ class BatchDecodeRunner:
         self.md_sh1 = g.alloc((M, m.local_inter), np.float32, MEM_CACHED)
         self.md_sh3 = g.alloc((M, m.local_inter), np.float32, MEM_CACHED)
         self.md_sha = g.alloc((M, m.local_inter), np.float32, MEM_CACHED)
-        self.md_gate = g.alloc((128, hp["n_routed"]), np.float32, MEM_CACHED)
+        self.md_gate = g.alloc((256, hp["n_routed"]), np.float32, MEM_CACHED)
         self.md_top_e = g.alloc((M, n_act), np.int32, MEM_CACHED)
         self.md_top_w = g.alloc((M, n_act), np.float32, MEM_CACHED)
         self._md_top_e_mv = memoryview(self.md_top_e).cast("B")
@@ -408,9 +408,9 @@ class BatchDecodeRunner:
         self._md_tx_mv = memoryview(self.md_tx_bf).cast("B")
         self._md_rx_mv = memoryview(self.md_rx_bf).cast("B")
         self.md_cap_h = [g.alloc((M, dim), np.float32, MEM_CACHED) for _ in range(3)]
-        self.md_logits = g.alloc((128, m.local_vocab), np.float32, MEM_CACHED)
-        self.md_head_ap = g.alloc((M, m.local_vocab), np.float32, MEM_CACHED)
-        self.md_head_thr = g.alloc((M, 2), np.float32, MEM_CACHED)
+        self.md_logits = g.alloc((256, m.local_vocab), np.float32, MEM_CACHED)
+        self.md_head_ap = g.alloc((16, m.local_vocab), np.float32, MEM_CACHED)
+        self.md_head_thr = g.alloc((16, 2), np.float32, MEM_CACHED)
         # GPU Engram buffers (eliminates slow CPU Engram loop for N >= 7!)
         self.md_eng_ew = g.alloc((M, 6144), np.uint8, MEM_CACHED)
         self.md_eng_es = g.alloc((M, 192), np.uint8, MEM_CACHED)
@@ -432,8 +432,8 @@ class BatchDecodeRunner:
         self.md_st_sc = g.alloc((max(1, len(self._md_comp_layers)), M, hd), np.float32, MEM_CACHED)
         # Batched compressor scratch for N >= 7 (1 WMMA BF16 GEMM + 1-dispatch multi-slot copy/merge/quant!)
         n_cl = max(1, len(self._md_comp_layers))
-        self.md_ckv = g.alloc((128, hd), np.float32, MEM_CACHED)
-        self.md_csc = g.alloc((128, hd), np.float32, MEM_CACHED)
+        self.md_ckv = g.alloc((256, hd), np.float32, MEM_CACHED)
+        self.md_csc = g.alloc((256, hd), np.float32, MEM_CACHED)
         self.md_clat_in = g.alloc((M, hd), np.float32, MEM_CACHED)
         self.md_clat = g.alloc((M, hd), np.float32, MEM_CACHED)
         self.md_ik = g.alloc((M, hp["index_head_dim"]), np.float32, MEM_CACHED)
@@ -459,7 +459,7 @@ class BatchDecodeRunner:
         self.md_ex_bf = g.alloc((MS, dim), np.uint16, MEM_CACHED)
         self.md_eh1 = g.alloc((MS, inter), np.float32, MEM_CACHED)
         self.md_eh3 = g.alloc((MS, inter), np.float32, MEM_CACHED)
-        self.md_eha = g.alloc((MS, inter), np.float32, MEM_CACHED)
+        self.md_eha = self.md_eh1
         self.md_eha_bf = g.alloc((MS, inter), np.uint16, MEM_CACHED)
         self.md_eo = g.alloc((MS, dim), np.float32, MEM_CACHED)
         self.md_tok_map = g.alloc((M, 8), np.uint32, MEM_CACHED)
@@ -484,16 +484,16 @@ class BatchDecodeRunner:
         self.md_p8_x2 = g.alloc(MS, np.uint64, MEM_CACHED)
         self.md_p8_y2 = g.alloc(MS, np.uint64, MEM_CACHED)
         self.md_p8_t2 = g.alloc(MS * 4, np.uint32, MEM_CACHED)
-        self.md_wm_a = g.alloc(MS * 2, np.uint64, MEM_CACHED)
-        self.md_wm_w = g.alloc(MS * 2, np.uint64, MEM_CACHED)
-        self.md_wm_s = g.alloc(MS * 2, np.uint64, MEM_CACHED)
-        self.md_wm_c = g.alloc(MS * 2, np.uint64, MEM_CACHED)
-        self.md_wm_m = g.alloc(MS * 2, np.uint32, MEM_CACHED)
-        self.md_wm_a2 = g.alloc(MS, np.uint64, MEM_CACHED)
-        self.md_wm_w2 = g.alloc(MS, np.uint64, MEM_CACHED)
-        self.md_wm_s2 = g.alloc(MS, np.uint64, MEM_CACHED)
-        self.md_wm_c2 = g.alloc(MS, np.uint64, MEM_CACHED)
-        self.md_wm_m2 = g.alloc(MS, np.uint32, MEM_CACHED)
+        self.md_wm_a = g.alloc((MS + 64) * 2, np.uint64, MEM_CACHED)
+        self.md_wm_w = g.alloc((MS + 64) * 2, np.uint64, MEM_CACHED)
+        self.md_wm_s = g.alloc((MS + 64) * 2, np.uint64, MEM_CACHED)
+        self.md_wm_c = g.alloc((MS + 64) * 2, np.uint64, MEM_CACHED)
+        self.md_wm_m = g.alloc((MS + 64) * 2, np.uint32, MEM_CACHED)
+        self.md_wm_a2 = g.alloc(MS + 64, np.uint64, MEM_CACHED)
+        self.md_wm_w2 = g.alloc(MS + 64, np.uint64, MEM_CACHED)
+        self.md_wm_s2 = g.alloc(MS + 64, np.uint64, MEM_CACHED)
+        self.md_wm_c2 = g.alloc(MS + 64, np.uint64, MEM_CACHED)
+        self.md_wm_m2 = g.alloc(MS + 64, np.uint32, MEM_CACHED)
         # C fastpath scratch for c_medium_moe_prep / c_medium_moe_pack_wave (zero per-layer alloc!)
         self._c_md_ue = np.empty(384, dtype=np.int32)
         self._c_md_st = np.empty(384, dtype=np.int32)
@@ -618,6 +618,9 @@ class BatchDecodeRunner:
                 if 0 < N - (c0 + ck) < 2 and ck == 6: ck = 5
                 chunks.append((c0, c0 + ck)); c0 += ck
 
+        gy64 = (N + 63) // 64
+        gy128 = (N + 127) // 128
+
         def fp8_op(wb, x_buf, y_buf, grouped=False, convert_x=True):
             if not use_v3:
                 for c0, c1 in chunks:
@@ -627,12 +630,12 @@ class BatchDecodeRunner:
             if grouped:
                 g.launch("k_f32_to_bf16", ((N * lnh * hd + 511) // 512, 1, 1), (256, 1, 1), [x_buf, self.md_ao_bf, N * lnh * hd])
                 g.barrier()
-                g.launch("k_wmma_fp8_v3_grp4", (ol // 64, 1, log_), (128, 1, 1), [self.md_ao_bf, w, y_buf, N, log_])
+                g.launch("k_wmma_fp8_v3_grp4", (ol // 64, gy64, log_), (128, 1, 1), [self.md_ao_bf, w, y_buf, N, log_])
             else:
                 if convert_x:
                     g.launch("k_f32_to_bf16", ((N * k + 511) // 512, 1, 1), (256, 1, 1), [x_buf, self.md_xbf, N * k])
                     g.barrier()
-                g.launch("k_wmma_fp8_v3", ((rows + 63) // 64, 1, 1), (128, 1, 1), [self.md_xbf, w, y_buf, N, rows, k])
+                g.launch("k_wmma_fp8_v3", ((rows + 63) // 64, gy64, 1), (128, 1, 1), [self.md_xbf, w, y_buf, N, rows, k])
 
         # Use 16/8-token HC chunks (k_f32_gemv_sk8_t16/t8 -> 1 chunk at B=8,16; 4 chunks at B=64!)
         hc_chunks = []; c_hc = 0
@@ -732,10 +735,10 @@ class BatchDecodeRunner:
                 g.barrier()
             if N >= 13:
                 if self._has_bf16_m64n16:
-                    g.launch("k_wmma_bf16_m64n16", ((hp["n_routed"] + 15) // 16, 1, 1), (128, 1, 1),
+                    g.launch("k_wmma_bf16_m64n16", ((hp["n_routed"] + 15) // 16, gy64, 1), (128, 1, 1),
                              [self.md_xbf, d["gate_w"], self.md_gate, N, hp["n_routed"], dim])
                 else:
-                    g.launch("k_wmma_bf16_gemm", ((hp["n_routed"] + 127) // 128, 1, 1), (256, 1, 1),
+                    g.launch("k_wmma_bf16_gemm", ((hp["n_routed"] + 127) // 128, gy128, 1), (256, 1, 1),
                              [self.md_xbf, d["gate_w"], self.md_gate, N, hp["n_routed"], dim])
             else:
                 for c0, c1 in chunks:
@@ -776,7 +779,7 @@ class BatchDecodeRunner:
         if N >= 13:
             g.launch("k_f32_to_bf16", ((N * dim + 511) // 512, 1, 1), (256, 1, 1), [self.md_xn, self.md_xbf, N * dim])
             g.barrier()
-            g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, 1, 1), (256, 1, 1),
+            g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, gy128, 1), (256, 1, 1),
                      [self.md_xbf, m.head_w, self.md_logits, N, m.local_vocab, dim])
         elif hasattr(m, "head_i6") and "k_head_i6_s1_t6" in g.kt:
             # 100% bit-exact 6-bit Cauchy-Schwarz greedy head for N = 2..12 (~2 ms vs ~6 ms BF16!)
@@ -811,7 +814,7 @@ class BatchDecodeRunner:
         self._ensure_medium()
         m = self.m; vf = self.vf; g = self.g; hp = m.hp
         N = len(token_ids)
-        assert 2 <= N <= 64
+        assert 2 <= N <= 192
         for sl, p in zip(tok_slots, tok_pos):
             if p >= sl.cap_seq - 64: sl.ensure_capacity(p + 64)
         dim, hd, inter, hc = hp["dim"], hp["head_dim"], hp["moe_inter"], hp["hc"]
@@ -913,7 +916,7 @@ class BatchDecodeRunner:
                     w_e, r_e, k_e = d["eng_wkv"]
                     g.launch("k_engram_deq_bf16", (192, N, 1), (32, 1, 1), [self.md_eng_ew, self.md_eng_es, self.md_xbf, N])
                     g.barrier()
-                    g.launch("k_wmma_fp8_v3", ((r_e + 63) // 64, 1, 1), (128, 1, 1), [self.md_xbf, w_e, self.md_eng_kv, N, r_e, k_e])
+                    g.launch("k_wmma_fp8_v3", ((r_e + 63) // 64, (N + 63) // 64, 1), (128, 1, 1), [self.md_xbf, w_e, self.md_eng_kv, N, r_e, k_e])
                     if m.world == 1:
                         g.barrier()
                         kv_e = self.md_eng_kv
@@ -996,14 +999,15 @@ class BatchDecodeRunner:
                     c_idx = self._md_comp_map[L]
                     if N >= 7:
                         g.launch("k_f32_to_bf16", ((N * dim + 511) // 512, 1, 1), (256, 1, 1), [self.md_xn, self.md_xbf, N * dim]); g.barrier()
+                        gy64_c = (N + 63) // 64; gy128_c = (N + 127) // 128
                         if self._has_bf16_m64n16:
-                            g.launch("k_wmma_bf16_m64n16", (hd // 16, 1, 1), (128, 1, 1), [self.md_xbf, d["comp_wkv"], self.md_ckv, N, hd, dim])
+                            g.launch("k_wmma_bf16_m64n16", (hd // 16, gy64_c, 1), (128, 1, 1), [self.md_xbf, d["comp_wkv"], self.md_ckv, N, hd, dim])
                             if ratio > 1:
-                                g.launch("k_wmma_bf16_m64n16", (hd // 16, 1, 1), (128, 1, 1), [self.md_xbf, d["comp_wgate"], self.md_csc, N, hd, dim])
+                                g.launch("k_wmma_bf16_m64n16", (hd // 16, gy64_c, 1), (128, 1, 1), [self.md_xbf, d["comp_wgate"], self.md_csc, N, hd, dim])
                         else:
-                            g.launch("k_wmma_bf16_gemm", (hd // 128, 1, 1), (256, 1, 1), [self.md_xbf, d["comp_wkv"], self.md_ckv, N, hd, dim])
+                            g.launch("k_wmma_bf16_gemm", (hd // 128, gy128_c, 1), (256, 1, 1), [self.md_xbf, d["comp_wkv"], self.md_ckv, N, hd, dim])
                             if ratio > 1:
-                                g.launch("k_wmma_bf16_gemm", (hd // 128, 1, 1), (256, 1, 1), [self.md_xbf, d["comp_wgate"], self.md_csc, N, hd, dim])
+                                g.launch("k_wmma_bf16_gemm", (hd // 128, gy128_c, 1), (256, 1, 1), [self.md_xbf, d["comp_wgate"], self.md_csc, N, hd, dim])
                         g.barrier()
                     if N >= 7 and ratio == 1:
                         # Fully batched ratio=1 compressor (L=20): 5 barriers + 1-dispatch multi-slot quantizers!
@@ -1564,7 +1568,7 @@ class BatchDecodeRunner:
             g.launch("k_hc_batch_pre", ((dim + 255) // 256, N, 1), (256, 1, 1), [self.md_h0, self.md_pre0, self.md_x, dim]); g.barrier()
             g.launch("k_rmsnorm", (N, 1, 1), (256, 1, 1), [self.md_x, m.final_norm, self.md_xn, dim, eps_b]); g.barrier()
             g.launch("k_f32_to_bf16", ((N * dim + 511) // 512, 1, 1), (256, 1, 1), [self.md_xn, self.md_xbf, N * dim]); g.barrier()
-            g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, 1, 1), (256, 1, 1),
+            g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, (N + 127) // 128, 1), (256, 1, 1),
                      [self.md_xbf, m.head_w, self.md_logits, N, m.local_vocab, dim]); g.finish()
         else:
             eps_b = _fbits(hp["norm_eps"])
@@ -1613,9 +1617,9 @@ class BatchDecodeRunner:
         m = self.m; ds = m.dspark; hp = m.hp; win = hp["window"]
         B = len(slots)
         do_samp = (temps is not None)
-        assert ds is not None and ds.loaded and 1 <= B <= 32
-        dk = min(draft_k, max(1, (64 // B) - 1))
-        pcum_b = 0.14 if do_samp else (0.18 if B <= 2 else (0.22 if B <= 4 else (0.24 if B <= 8 else 0.28)))
+        assert ds is not None and ds.loaded and 1 <= B <= 64
+        dk = min(draft_k, max(1, (192 // B) - 1))
+        pcum_b = 0.14 if do_samp else (0.18 if B <= 4 else (0.20 if B <= 16 else 0.22))
 
         _dsb_prof = (os.environ.get("ATHENA_DSB_PROF") == "1") and (m.rank == 0)
         if _dsb_prof: _td0 = time.perf_counter()
@@ -1641,7 +1645,7 @@ class BatchDecodeRunner:
                 if lookup is not None and getattr(m, "lookup_enabled", LOOKUP_ENABLED):
                     mk_cfg = getattr(m, "lookup_max_k", None)
                     mk = LOOKUP_MAX_K if mk_cfg is None else int(mk_cfg)
-                    cap_b = min(mk, max(1, VERIFY_ROWS // B - 1)) if mk > 0 else 0
+                    cap_b = min(mk, 63, max(1, VERIFY_ROWS // B - 1)) if mk > 0 else 0
                     for b in range(B):
                         D = all_drafts[b]
                         L = lookup[b][:cap_b] if (cap_b > 0 and b < len(lookup)) else []
@@ -3169,13 +3173,13 @@ class DS41ServeAdapter:
         m = self.m
         B = len(slot_ids)
         do_samp = (reqs is not None and any(r.temperature > 0.0 for r in reqs))
-        max_b_ds = 8 if do_samp else 32
+        max_b_ds = 16 if do_samp else 64
         if not self.dspark_enabled or m.dspark is None or not m.dspark.loaded or B > max_b_ds:
             return None
         slots = [self.slots[sid] for sid in slot_ids]
         if any(not sl.ds_win_kv for sl in slots):
             return None
-        dk = min(draft_k, max(1, (64 // B) - 1))
+        dk = min(draft_k, max(1, (192 // B) - 1))
         lookup, mlens = (None, None) if do_samp else self.batch_runner.compute_lookup(slots, last_tokens)
         temps = [float(r.temperature) for r in reqs] if do_samp else None
         top_ps = [float(r.top_p) for r in reqs] if do_samp else None

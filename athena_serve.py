@@ -617,8 +617,8 @@ class ContinuousScheduler:
                 slot_ids = [r.slot_id for r in cur_batch]
                 in_toks = [r.next_tok for r in cur_batch]
                 all_greedy = all(r.temperature <= 0.0 for r in cur_batch)
-                max_b_samp = int(os.environ.get("ATHENA_BATCH_SPEC_MAX_SAMP", "8"))
-                max_b_spec = 32 if all_greedy else max_b_samp
+                max_b_samp = int(os.environ.get("ATHENA_BATCH_SPEC_MAX_SAMP", "16"))
+                max_b_spec = 64 if all_greedy else max_b_samp
                 min_rem = min(r.max_tokens - len(r.gen_ids) for r in cur_batch)
                 can_batch_spec = (
                     self.use_speculative
@@ -637,7 +637,10 @@ class ContinuousScheduler:
                     acc_lists = None
                     if can_batch_spec:
                         nb = len(cur_batch)
-                        dk_cur = 4 if (nb == 2 and all_greedy) else (3 if nb <= 4 else (2 if nb <= 12 else 1))
+                        if all_greedy:
+                            dk_cur = 5 if nb <= 32 else (3 if nb <= 48 else 2)
+                        else:
+                            dk_cur = 3 if nb <= 8 else 2
                         dk_cur = min(dk_cur, min_rem - 1)
                         acc_lists = self.adapter.step_decode_dspark_batch(
                             slot_ids, in_toks, draft_k=dk_cur, reqs=(None if all_greedy else cur_batch)

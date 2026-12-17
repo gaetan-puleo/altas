@@ -155,7 +155,7 @@ LOOKUP_MAX_K = int(os.environ.get("ATHENA_LOOKUP_MAX_K", "6"))      # max lookup
 LOOKUP_MATCH_CAP = int(os.environ.get("ATHENA_LOOKUP_CAP", "64"))   # longest match considered
 LOOKUP_CHAIN = int(os.environ.get("ATHENA_LOOKUP_CHAIN", "8"))      # candidates per key
 LOOKUP_WINDOW = int(os.environ.get("ATHENA_LOOKUP_WINDOW", "65536"))  # max n-grams kept per slot
-VERIFY_ROWS = 64                                                 # _step_tokens_medium hard limit
+VERIFY_ROWS = 192                                                # _step_tokens_medium hard limit
 
 
 class SlotLookup:
