@@ -7,7 +7,7 @@ Optimizations (combining Athena saturated ASM + ds41x tricks):
   - Cumulative confidence gating (pcum = prod p_i): keeps deep chains when confident, cuts dead rows early!
   - Batched k_sparse_attn_2kv_batch + k_mxfp4_w1w3_me / k_swiglu_me / k_mxfp4_w2_me / k_reduce_tok_bf16 + k_hc_batch_post_bf16!
 """
-import math, os, struct, sys, time
+import ctypes, math, os, struct, sys, time
 import numpy as np
 from athena_kfd import MEM_CACHED
 
@@ -156,6 +156,7 @@ class DSparkDrafter:
                 "hc_ffn_scale": m._to_gpu_f32(f"{p}.hc_ffn_scale"),
                 "win_kv": g.alloc((hp["window"] + B, hd), np.float32, MEM_CACHED),
                 "experts": {},
+                "slot_ptrs": np.zeros((self.n_experts, 6), dtype=np.uint64),
             }
             for eid in range(R, self.n_experts, W):
                 sl = m._alloc_expert_slot()
@@ -164,6 +165,8 @@ class DSparkDrafter:
                 m._pread_tensor_into(f"{ep}.w3.weight", sl[2]); m._pread_tensor_into(f"{ep}.w3.scale", sl[3])
                 m._pread_tensor_into(f"{ep}.w2.weight", sl[4]); m._pread_tensor_into(f"{ep}.w2.scale", sl[5])
                 b["experts"][eid] = sl
+                b["slot_ptrs"][eid] = (sl[6], sl[7], sl[8], sl[9], sl[10], sl[11])
+            b["gate_b"] = np.ascontiguousarray(b["gate_b"], dtype=np.float32)
             self.blocks.append(b)
 
         # Dedicated B=5 GPU scratch buffers + PM4 graphs!
@@ -343,6 +346,50 @@ class DSparkDrafter:
                      [self.head_i4, self.head_sc4, self.xn, self.logits, m.local_vocab, dim])
         self._gr_head = g.graph_end()
 
+        self._c_ds_ok = False
+        try:
+            from verify import _C_DSPARK_MOE, _KfdQueue, _KfdKernel, _MoeScratch
+            knames = (
+                "k_mxfp4_w1w3_me", "k_mxfp4_w2_me",
+                "k_p8_5120_t2_me", "k_p8_5120_t3_me", "k_p8_5120_t4_me",
+                "k_p8_2304_t2_me", "k_p8_2304_t3_me", "k_p8_2304_t4_me",
+                "k_swiglu_me", "k_reduce_tok_bf16",
+            )
+            if _C_DSPARK_MOE is not None and W > 1 and all(kn in g.kernels for kn in knames):
+                self._c_ds_fn = _C_DSPARK_MOE
+                self._c_ks = (_KfdKernel * 10)()
+                for idx_k, kn in enumerate(knames):
+                    kk = g.kernels[kn]
+                    self._c_ks[idx_k] = _KfdKernel(
+                        kk.pgm, kk.pgm_lo, kk.pgm_hi, kk.rsrc1, kk.rsrc2_eff, kk.rsrc3,
+                        kk.lds, kk.kernarg_size, kk.kcp, 0,
+                    )
+                self._c_q = _KfdQueue(
+                    ring=g._ring_va, rptr=g._gart_va, wptr=g._gart_va + 64,
+                    doorbell=ctypes.addressof(g._doorbell),
+                    karg_base=g._karg_va, karg_va=g._karg_va,
+                    put=0, committed=0, rmask=g._rmask, koff=0, karg_sz=g._karg_sz,
+                    open=0, code_dirty=0,
+                    st_pgm=0, st_rsrc1=0, st_rsrc2=0, st_rsrc3=0, st_bx=0, st_by=0, st_bz=0, st_valid=0,
+                )
+                self._c_ms = _MoeScratch(
+                    me_w=self.me_w.ctypes.data, me_s=self.me_s.ctypes.data, me_x=self.me_x.ctypes.data, me_y=self.me_y.ctypes.data,
+                    me_w2=self.me_w2.ctypes.data, me_s2=self.me_s2.ctypes.data, me_x2=self.me_x2.ctypes.data, me_y2=self.me_y2.ctypes.data,
+                    p8_w=self.p8_w.ctypes.data, p8_s=self.p8_s.ctypes.data, p8_x=self.p8_x.ctypes.data, p8_y=self.p8_y.ctypes.data, p8_t=self.p8_t.ctypes.data,
+                    p8_w2=self.p8_w2.ctypes.data, p8_s2=self.p8_s2.ctypes.data, p8_x2=self.p8_x2.ctypes.data, p8_y2=self.p8_y2.ctypes.data, p8_t2=self.p8_t2.ctypes.data,
+                    me_rw=self.me_rw.ctypes.data, tok_map=self.tok_map.ctypes.data, tok_cnt=self.tok_cnt.ctypes.data,
+                    va_me_w=self.me_w.ctypes.data, va_me_s=self.me_s.ctypes.data, va_me_x=self.me_x.ctypes.data, va_me_y=self.me_y.ctypes.data,
+                    va_me_w2=self.me_w2.ctypes.data, va_me_s2=self.me_s2.ctypes.data, va_me_x2=self.me_x2.ctypes.data, va_me_y2=self.me_y2.ctypes.data,
+                    va_p8_w=self.p8_w.ctypes.data, va_p8_s=self.p8_s.ctypes.data, va_p8_x=self.p8_x.ctypes.data, va_p8_y=self.p8_y.ctypes.data, va_p8_t=self.p8_t.ctypes.data,
+                    va_p8_w2=self.p8_w2.ctypes.data, va_p8_s2=self.p8_s2.ctypes.data, va_p8_x2=self.p8_x2.ctypes.data, va_p8_y2=self.p8_y2.ctypes.data, va_p8_t2=self.p8_t2.ctypes.data,
+                    va_me_rw=self.me_rw.ctypes.data, va_tok_map=self.tok_map.ctypes.data, va_tok_cnt=self.tok_cnt.ctypes.data,
+                    va_xn=self.xn.ctypes.data, va_eh1=self.eh1.ctypes.data, va_eh3=self.eh3.ctypes.data,
+                    va_eha=self.eha.ctypes.data, va_eo=self.eo.ctypes.data, va_sub=self.sub.ctypes.data, va_tx_bf16=self.tx_bf.ctypes.data,
+                )
+                self._c_ds_ok = True
+        except Exception:
+            self._c_ds_ok = False
+
         self.loaded = True
         print(f"[rank {R}/{W}] DSpark 3-layer drafter ready in {time.monotonic() - t0:.1f}s ({self._head_mode} GPU head + kcap={self._ds_kcap} + early-cut + PM4 graphs)", file=sys.stderr, flush=True)
 
@@ -510,137 +557,167 @@ class DSparkDrafter:
             g._kick()
             g.wait(fence_r)
 
-            gl = np.array(self.gate[:B], copy=True)
-            sp = np.maximum(gl, 0.0) + np.log1p(np.exp(-np.abs(gl)))
-            sc = np.sqrt(sp)
-            top_e = np.sort(np.argpartition(-(sc + b["gate_b"][None, :]), self.top_k - 1, axis=-1)[:, :self.top_k], axis=-1)
-            tw = np.take_along_axis(sc, top_e, axis=-1)
-            tw = (tw / (np.sum(tw, axis=-1, keepdims=True) + 1e-20)) * hp["route_scale"]
-            if _ds_prof: _t1 = time.perf_counter(); tp["rt"] += _t1 - _t0; _t0 = _t1
+            c_ds_done = False
+            if self._c_ds_ok:
+                cq = self._c_q
+                cq.put = g._put; cq.committed = g._committed; cq.koff = g._koff
+                cq.open = 1 if g._open else 0; cq.code_dirty = 1 if g.code_dirty else 0
+                st = g._state
+                if st:
+                    cq.st_valid = 1
+                    cq.st_pgm, cq.st_rsrc1, cq.st_rsrc2, cq.st_rsrc3, cq.st_bx, cq.st_by, cq.st_bz = st
+                else:
+                    cq.st_valid = 0
+                rc_ds = self._c_ds_fn(
+                    ctypes.byref(cq), self._c_ks, ctypes.byref(self._c_ms),
+                    self.gate.ctypes.data, b["gate_b"].ctypes.data, b["slot_ptrs"].ctypes.data,
+                    B, self.n_experts, self.top_k, float(hp["route_scale"]),
+                    dim, inter, lim_b,
+                )
+                if rc_ds >= 0:
+                    g._put = cq.put; g._committed = cq.committed; g._koff = cq.koff
+                    g._open = bool(cq.open); g.code_dirty = bool(cq.code_dirty)
+                    if cq.st_valid:
+                        g._state = (cq.st_pgm, cq.st_rsrc1, cq.st_rsrc2, cq.st_rsrc3, cq.st_bx, cq.st_by, cq.st_bz)
+                    if _ds_prof: _t1 = time.perf_counter(); tp["rt"] += _t1 - _t0; _t0 = _t1
+                    g.finish()
+                    if _ds_prof: _t1 = time.perf_counter(); tp["moe"] += _t1 - _t0
+                    m.link.exchange_raw(self._tx_mv, self._rx_mv)
+                    if _ds_prof: tp["net"] += time.perf_counter() - _t1
+                    c_ds_done = True
 
-            by_exp = {}
-            for bi in range(B):
-                for ki in range(self.top_k):
-                    eid = int(top_e[bi, ki])
-                    if eid in b["experts"]:
-                        by_exp.setdefault(eid, []).append((bi, float(tw[bi, ki])))
+            if not c_ds_done:
+                gl = np.array(self.gate[:B], copy=True)
+                sp = np.maximum(gl, 0.0) + np.log1p(np.exp(-np.abs(gl)))
+                sc = np.sqrt(sp)
+                top_e = np.sort(np.argpartition(-(sc + b["gate_b"][None, :]), self.top_k - 1, axis=-1)[:, :self.top_k], axis=-1)
+                tw = np.take_along_axis(sc, top_e, axis=-1)
+                tw = (tw / (np.sum(tw, axis=-1, keepdims=True) + 1e-20)) * hp["route_scale"]
+                if _ds_prof: _t1 = time.perf_counter(); tp["rt"] += _t1 - _t0; _t0 = _t1
 
-            tok_slots = [[] for _ in range(B)]
-            if by_exp:
-                cur = 0
-                w_l = []; s_l = []; x_l = []; y_l = []
-                w2_l = []; s2_l = []; x2_l = []; y2_l = []
-                p8_by = {2: [], 3: [], 4: []}
-                rw_all = []
-                inter4 = inter * 4; dim4 = dim * 4
-                for eid in sorted(by_exp):
-                    sl = b["experts"][eid]; pairs = by_exp[eid]
-                    for off in range(0, len(pairs), 4):
-                        ch = pairs[off:off + 4]
-                        nt = len(ch)
-                        if nt == 1:
-                            tok0, w0 = ch[0]
-                            rw_all.append(w0); tok_slots[tok0].append(cur)
-                            w_l.append(sl[6]); w_l.append(sl[8]); s_l.append(sl[7]); s_l.append(sl[9])
-                            xt = xn_b + tok0 * dim4
-                            x_l.append(xt); x_l.append(xt)
-                            y_l.append(e1_b + cur * inter4); y_l.append(e3_b + cur * inter4)
-                            w2_l.append(sl[10]); s2_l.append(sl[11])
-                            x2_l.append(ea_b + cur * inter4); y2_l.append(eo_b + cur * dim4)
-                        else:
-                            t_c = []
-                            for bi, (tok, wv) in enumerate(ch):
-                                t_c.append(tok); rw_all.append(wv); tok_slots[tok].append(cur + bi)
-                            p8_by[nt].append((sl, t_c, cur))
-                        cur += nt
-                n1 = len(w2_l)
-                if n1:
-                    struct.pack_into(f"<{2*n1}Q", self._me_w_mv, 0, *w_l)
-                    struct.pack_into(f"<{2*n1}Q", self._me_s_mv, 0, *s_l)
-                    struct.pack_into(f"<{2*n1}Q", self._me_x_mv, 0, *x_l)
-                    struct.pack_into(f"<{2*n1}Q", self._me_y_mv, 0, *y_l)
-                    struct.pack_into(f"<{n1}Q", self._me_w2_mv, 0, *w2_l)
-                    struct.pack_into(f"<{n1}Q", self._me_s2_mv, 0, *s2_l)
-                    struct.pack_into(f"<{n1}Q", self._me_x2_mv, 0, *x2_l)
-                    struct.pack_into(f"<{n1}Q", self._me_y2_mv, 0, *y2_l)
-                struct.pack_into(f"<{cur}f", self._me_rw_mv, 0, *rw_all)
-                p8_ranges = []
-                if self._has_p8_me:
-                    o1 = 0; ot1 = 0; o2 = 0; ot2 = 0
-                    pw_l = []; ps_l = []; px_l = []; py_l = []; pt_l = []
-                    pw2_l = []; ps2_l = []; px2_l = []; py2_l = []; pt2_l = []
-                    for cnt in (2, 3, 4):
-                        jlist = p8_by[cnt]
-                        if not jlist: continue
-                        nj = len(jlist)
-                        p8_ranges.append((cnt, o1, 2 * nj, ot1, o2, nj, ot2))
-                        seq_c = self._seq_c[cnt]
-                        for sl, t_c, s0 in jlist:
-                            pw_l.append(sl[6]); pw_l.append(sl[8]); ps_l.append(sl[7]); ps_l.append(sl[9])
-                            px_l.append(xn_b); px_l.append(xn_b)
-                            py_l.append(e1_b + s0 * inter4); py_l.append(e3_b + s0 * inter4)
-                            pt_l.extend(t_c); pt_l.extend(t_c)
-                            pw2_l.append(sl[10]); ps2_l.append(sl[11])
-                            px2_l.append(ea_b + s0 * inter4); py2_l.append(eo_b + s0 * dim4)
-                            pt2_l.extend(seq_c)
-                        o1 += 2 * nj; ot1 += 2 * nj * cnt; o2 += nj; ot2 += nj * cnt
-                    if pw_l:
-                        struct.pack_into(f"<{len(pw_l)}Q", self._p8_w_mv, 0, *pw_l)
-                        struct.pack_into(f"<{len(ps_l)}Q", self._p8_s_mv, 0, *ps_l)
-                        struct.pack_into(f"<{len(px_l)}Q", self._p8_x_mv, 0, *px_l)
-                        struct.pack_into(f"<{len(py_l)}Q", self._p8_y_mv, 0, *py_l)
-                        struct.pack_into(f"<{len(pt_l)}I", self._p8_t_mv, 0, *pt_l)
-                        struct.pack_into(f"<{len(pw2_l)}Q", self._p8_w2_mv, 0, *pw2_l)
-                        struct.pack_into(f"<{len(ps2_l)}Q", self._p8_s2_mv, 0, *ps2_l)
-                        struct.pack_into(f"<{len(px2_l)}Q", self._p8_x2_mv, 0, *px2_l)
-                        struct.pack_into(f"<{len(py2_l)}Q", self._p8_y2_mv, 0, *py2_l)
-                        struct.pack_into(f"<{len(pt2_l)}I", self._p8_t2_mv, 0, *pt2_l)
-                if n1:
-                    g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1),
-                             [self.me_w, self.me_s, self.me_x, self.me_y, inter, dim])
-                if p8_ranges:
-                    for cnt, r_o1, r_n1c, r_ot1, _, _, _ in p8_ranges:
-                        g.launch(f"k_p8_5120_t{cnt}_me", ((inter + 31) // 32, r_n1c, 1), (128, 1, 1),
-                                 [self.p8_w[r_o1:], self.p8_s[r_o1:], self.p8_x[r_o1:], self.p8_y[r_o1:], self.p8_t[r_ot1:], dim, inter, inter])
-                elif not self._has_p8_me:
-                    for cnt in (2, 3, 4):
-                        for sl, t_c, s0 in p8_by[cnt]:
-                            g.launch(f"k_p8_5120_t{cnt}", ((inter + 31) // 32, 1, 1), (128, 1, 1), [sl[0], sl[1], xn_b, e1_b + s0 * inter4, dim, inter, inter] + t_c)
-                            g.launch(f"k_p8_5120_t{cnt}", ((inter + 31) // 32, 1, 1), (128, 1, 1), [sl[2], sl[3], xn_b, e3_b + s0 * inter4, dim, inter, inter] + t_c)
-                g.barrier()
-                g.launch("k_swiglu_me", ((inter + 255) // 256, cur, 1), (256, 1, 1),
-                         [self.eh1, self.eh3, self.eha, self.me_rw, inter, lim_b])
-                g.barrier()
-                if n1:
-                    g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1),
-                             [self.me_w2, self.me_s2, self.me_x2, self.me_y2, dim, inter])
-                if p8_ranges:
-                    for cnt, _, _, _, r_o2, r_n2c, r_ot2 in p8_ranges:
-                        g.launch(f"k_p8_2304_t{cnt}_me", ((dim + 31) // 32, r_n2c, 1), (128, 1, 1),
-                                 [self.p8_w2[r_o2:], self.p8_s2[r_o2:], self.p8_x2[r_o2:], self.p8_y2[r_o2:], self.p8_t2[r_ot2:], inter, dim, dim])
-                elif not self._has_p8_me:
-                    for cnt in (2, 3, 4):
-                        seq_c = list(self._seq_c[cnt])
-                        for sl, t_c, s0 in p8_by[cnt]:
-                            g.launch(f"k_p8_2304_t{cnt}", ((dim + 31) // 32, 1, 1), (128, 1, 1), [sl[4], sl[5], ea_b + s0 * inter4, eo_b + s0 * dim4, inter, dim, dim] + seq_c)
-                g.barrier()
+                by_exp = {}
+                for bi in range(B):
+                    for ki in range(self.top_k):
+                        eid = int(top_e[bi, ki])
+                        if eid in b["experts"]:
+                            by_exp.setdefault(eid, []).append((bi, float(tw[bi, ki])))
 
-            t_cnts = [len(v) for v in tok_slots]
-            struct.pack_into(f"<{B}I", self._tok_cnt_mv, 0, *t_cnts)
-            for tok, v in enumerate(tok_slots):
-                if v: struct.pack_into(f"<{len(v)}I", self._tok_map_mv, tok * 32, *v)
-            if m.world > 1:
-                g.launch("k_reduce_tok_bf16", ((dim + 511) // 512, B, 1), (256, 1, 1),
-                         [self.sub, self.eo, self.tok_map, self.tok_cnt, self.tx_bf, dim])
-                g.finish()
-                if _ds_prof: _t1 = time.perf_counter(); tp["moe"] += _t1 - _t0
-                m.link.exchange_raw(self._tx_mv, self._rx_mv)
-                if _ds_prof: tp["net"] += time.perf_counter() - _t1
-            else:
+                tok_slots = [[] for _ in range(B)]
+                if by_exp:
+                    cur = 0
+                    w_l = []; s_l = []; x_l = []; y_l = []
+                    w2_l = []; s2_l = []; x2_l = []; y2_l = []
+                    p8_by = {2: [], 3: [], 4: []}
+                    rw_all = []
+                    inter4 = inter * 4; dim4 = dim * 4
+                    for eid in sorted(by_exp):
+                        sl = b["experts"][eid]; pairs = by_exp[eid]
+                        for off in range(0, len(pairs), 4):
+                            ch = pairs[off:off + 4]
+                            nt = len(ch)
+                            if nt == 1:
+                                tok0, w0 = ch[0]
+                                rw_all.append(w0); tok_slots[tok0].append(cur)
+                                w_l.append(sl[6]); w_l.append(sl[8]); s_l.append(sl[7]); s_l.append(sl[9])
+                                xt = xn_b + tok0 * dim4
+                                x_l.append(xt); x_l.append(xt)
+                                y_l.append(e1_b + cur * inter4); y_l.append(e3_b + cur * inter4)
+                                w2_l.append(sl[10]); s2_l.append(sl[11])
+                                x2_l.append(ea_b + cur * inter4); y2_l.append(eo_b + cur * dim4)
+                            else:
+                                t_c = []
+                                for bi, (tok, wv) in enumerate(ch):
+                                    t_c.append(tok); rw_all.append(wv); tok_slots[tok].append(cur + bi)
+                                p8_by[nt].append((sl, t_c, cur))
+                            cur += nt
+                    n1 = len(w2_l)
+                    if n1:
+                        struct.pack_into(f"<{2*n1}Q", self._me_w_mv, 0, *w_l)
+                        struct.pack_into(f"<{2*n1}Q", self._me_s_mv, 0, *s_l)
+                        struct.pack_into(f"<{2*n1}Q", self._me_x_mv, 0, *x_l)
+                        struct.pack_into(f"<{2*n1}Q", self._me_y_mv, 0, *y_l)
+                        struct.pack_into(f"<{n1}Q", self._me_w2_mv, 0, *w2_l)
+                        struct.pack_into(f"<{n1}Q", self._me_s2_mv, 0, *s2_l)
+                        struct.pack_into(f"<{n1}Q", self._me_x2_mv, 0, *x2_l)
+                        struct.pack_into(f"<{n1}Q", self._me_y2_mv, 0, *y2_l)
+                    struct.pack_into(f"<{cur}f", self._me_rw_mv, 0, *rw_all)
+                    p8_ranges = []
+                    if self._has_p8_me:
+                        o1 = 0; ot1 = 0; o2 = 0; ot2 = 0
+                        pw_l = []; ps_l = []; px_l = []; py_l = []; pt_l = []
+                        pw2_l = []; ps2_l = []; px2_l = []; py2_l = []; pt2_l = []
+                        for cnt in (2, 3, 4):
+                            jlist = p8_by[cnt]
+                            if not jlist: continue
+                            nj = len(jlist)
+                            p8_ranges.append((cnt, o1, 2 * nj, ot1, o2, nj, ot2))
+                            seq_c = self._seq_c[cnt]
+                            for sl, t_c, s0 in jlist:
+                                pw_l.append(sl[6]); pw_l.append(sl[8]); ps_l.append(sl[7]); ps_l.append(sl[9])
+                                px_l.append(xn_b); px_l.append(xn_b)
+                                py_l.append(e1_b + s0 * inter4); py_l.append(e3_b + s0 * inter4)
+                                pt_l.extend(t_c); pt_l.extend(t_c)
+                                pw2_l.append(sl[10]); ps2_l.append(sl[11])
+                                px2_l.append(ea_b + s0 * inter4); py2_l.append(eo_b + s0 * dim4)
+                                pt2_l.extend(seq_c)
+                            o1 += 2 * nj; ot1 += 2 * nj * cnt; o2 += nj; ot2 += nj * cnt
+                        if pw_l:
+                            struct.pack_into(f"<{len(pw_l)}Q", self._p8_w_mv, 0, *pw_l)
+                            struct.pack_into(f"<{len(ps_l)}Q", self._p8_s_mv, 0, *ps_l)
+                            struct.pack_into(f"<{len(px_l)}Q", self._p8_x_mv, 0, *px_l)
+                            struct.pack_into(f"<{len(py_l)}Q", self._p8_y_mv, 0, *py_l)
+                            struct.pack_into(f"<{len(pt_l)}I", self._p8_t_mv, 0, *pt_l)
+                            struct.pack_into(f"<{len(pw2_l)}Q", self._p8_w2_mv, 0, *pw2_l)
+                            struct.pack_into(f"<{len(ps2_l)}Q", self._p8_s2_mv, 0, *ps2_l)
+                            struct.pack_into(f"<{len(px2_l)}Q", self._p8_x2_mv, 0, *px2_l)
+                            struct.pack_into(f"<{len(py2_l)}Q", self._p8_y2_mv, 0, *py2_l)
+                            struct.pack_into(f"<{len(pt2_l)}I", self._p8_t2_mv, 0, *pt2_l)
+                    if n1:
+                        g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1),
+                                 [self.me_w, self.me_s, self.me_x, self.me_y, inter, dim])
+                    if p8_ranges:
+                        for cnt, r_o1, r_n1c, r_ot1, _, _, _ in p8_ranges:
+                            g.launch(f"k_p8_5120_t{cnt}_me", ((inter + 31) // 32, r_n1c, 1), (128, 1, 1),
+                                     [self.p8_w[r_o1:], self.p8_s[r_o1:], self.p8_x[r_o1:], self.p8_y[r_o1:], self.p8_t[r_ot1:], dim, inter, inter])
+                    elif not self._has_p8_me:
+                        for cnt in (2, 3, 4):
+                            for sl, t_c, s0 in p8_by[cnt]:
+                                g.launch(f"k_p8_5120_t{cnt}", ((inter + 31) // 32, 1, 1), (128, 1, 1), [sl[0], sl[1], xn_b, e1_b + s0 * inter4, dim, inter, inter] + t_c)
+                                g.launch(f"k_p8_5120_t{cnt}", ((inter + 31) // 32, 1, 1), (128, 1, 1), [sl[2], sl[3], xn_b, e3_b + s0 * inter4, dim, inter, inter] + t_c)
+                    g.barrier()
+                    g.launch("k_swiglu_me", ((inter + 255) // 256, cur, 1), (256, 1, 1),
+                             [self.eh1, self.eh3, self.eha, self.me_rw, inter, lim_b])
+                    g.barrier()
+                    if n1:
+                        g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1),
+                                 [self.me_w2, self.me_s2, self.me_x2, self.me_y2, dim, inter])
+                    if p8_ranges:
+                        for cnt, _, _, _, r_o2, r_n2c, r_ot2 in p8_ranges:
+                            g.launch(f"k_p8_2304_t{cnt}_me", ((dim + 31) // 32, r_n2c, 1), (128, 1, 1),
+                                     [self.p8_w2[r_o2:], self.p8_s2[r_o2:], self.p8_x2[r_o2:], self.p8_y2[r_o2:], self.p8_t2[r_ot2:], inter, dim, dim])
+                    elif not self._has_p8_me:
+                        for cnt in (2, 3, 4):
+                            seq_c = list(self._seq_c[cnt])
+                            for sl, t_c, s0 in p8_by[cnt]:
+                                g.launch(f"k_p8_2304_t{cnt}", ((dim + 31) // 32, 1, 1), (128, 1, 1), [sl[4], sl[5], ea_b + s0 * inter4, eo_b + s0 * dim4, inter, dim, dim] + seq_c)
+                    g.barrier()
+
+                t_cnts = [len(v) for v in tok_slots]
+                struct.pack_into(f"<{B}I", self._tok_cnt_mv, 0, *t_cnts)
                 for tok, v in enumerate(tok_slots):
-                    for sl_i in v:
-                        g.launch("k_add_scaled", ((dim + 255) // 256, 1, 1), (256, 1, 1), [self.sub[tok], self.eo[sl_i], _fbits(1.0), dim]); g.barrier()
-                if _ds_prof: tp["moe"] += time.perf_counter() - _t0
+                    if v: struct.pack_into(f"<{len(v)}I", self._tok_map_mv, tok * 32, *v)
+                if m.world > 1:
+                    g.launch("k_reduce_tok_bf16", ((dim + 511) // 512, B, 1), (256, 1, 1),
+                             [self.sub, self.eo, self.tok_map, self.tok_cnt, self.tx_bf, dim])
+                    g.finish()
+                    if _ds_prof: _t1 = time.perf_counter(); tp["moe"] += _t1 - _t0
+                    m.link.exchange_raw(self._tx_mv, self._rx_mv)
+                    if _ds_prof: tp["net"] += time.perf_counter() - _t1
+                else:
+                    for tok, v in enumerate(tok_slots):
+                        for sl_i in v:
+                            g.launch("k_add_scaled", ((dim + 255) // 256, 1, 1), (256, 1, 1), [self.sub[tok], self.eo[sl_i], _fbits(1.0), dim]); g.barrier()
+                    if _ds_prof: tp["moe"] += time.perf_counter() - _t0
             g.graph_launch(gr4); g.barrier()
 
         # 1. Collapse + norm ONLY (0.05 ms!) -> check draft 0 confidence & SpecPilot gate BEFORE running the draft head!

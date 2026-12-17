@@ -307,6 +307,18 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
   - Suite 3 domaines (`fr_prose` + `py_code` + `physics`) : chaud `T=0.0` **`32,06 tok/s`** (`t_draft = 5,40 ms`), froid `T=1.0` **`20,18 tok/s`**, `B=2` concurrent validé.
   - Note `tbrelay` : `/dev/tbstream{0,1}` sont `root:root 0600` (`NO_SUDO`), et le profil `verify` a montré que `net` (80 all-reduces USB4) ne coûte que `11,1–13,4 ms/step` (`~139–167 µs`/AR). Note tree drafting 2 branches : rejeté par le modèle de coût MoE (`+12,7 ms`/ligne exige `p(top-2) > 0,39`).
 
+#### 3.5.10 Fastpaths C (`athena_fast.c`) + GPU Engram Gate + Exact 6-bit Greedy Head (commits `55 tok/s` push — 100 % lossless)
+- **`athena_fast.c` (`build/libathena_fast.so`, `gcc -O3 -march=native`)** :
+  - `c_exchange_raw` : échange full-duplex 1 ou 2 rails **sans GIL et sans exceptions Python `BlockingIOError`** avec polling entrelacé des 2 câbles USB4 (`athena_dist.py`).
+  - `c_verify_moe_fast` : assignation balancée + packing pointeurs `me_*`/`p8_*` + émission directe des paquets PM4 KFD dans le ring buffer pour tous les experts chauds (`~1,5 µs/couche`, `0,06 ms` sur 40 couches vs `6,0 ms` Python — **100 % caché derrière `gr3_sh`**, fallback Python transparent dès qu'un expert est froid ou non touché).
+  - `c_dspark_route_and_moe` : routage `sqrt(softplus)` top-3 + packing + émission PM4 directe des 3 couches DSpark (`t_draft` : **`5,40 → 4,92–5,32 ms`**).
+  - `c_engram_deq_f32` & `c_engram_unpack_bf16_pair` + **`k_engram_gate_batch` sur GPU** + `exchange_raw` (zéro lecture/écriture CPU de `h0` depuis GTT) + tranches ring zéro-allocation `w_ixs`.
+- **Head glouton exact 6-bit Cauchy-Schwarz (`gr_head_greedy` dans `verify.py`)** : pour `full_logits=False`, `k_head_i6_s1_t{K} + k_head_thr(delta=0) + k_head_i6_s2 + k_argmax_batch` fusionné dans un seul graphe PM4 (`2,82–3,09 ms → 1,29–1,62 ms`, `−1,50 ms/step`, 100 % bit-exact).
+- **Résultats unprofiled (100 % bit-exact `191/192` TF Top-1, `64/64` exact prefix)** :
+  - Latences `verify` chaudes : **`t_ver[2..6] = 53,8 / 62,0 / 69,4 / 82,5 / 87,5 ms`** (vs `72,7 / 87,3 / 99,5 / 113,0 / 126,4 ms` avant → **`−19 à −39 ms/step`**, `1,35×–1,44×` plus rapide).
+  - Python Dijkstra chaud (`T=0.0`, 117 tok) : **`54,97 tok/s` wall (`2,129 s`)** (`K=6` : `5,87 tok/step` → **`63,2 tok/s` sur les steps `K=6`**), reproductible `54,84 / 54,97 tok/s`.
+  - Suite 3 domaines `T=1.0` : froid **`20,90 tok/s`** (`t_draft = 4,92 ms`), chaud **`25,98 tok/s`** (même avec 464 misses) ; `eval_top1_local.py` free-run **`32,02 tok/s`** moy. (`py_code` **`39,61 tok/s`** avec misses).
+
 ---
 
 ## 4. Papiers DeepSeek-V4 / V4.1 / CED / Engram / DSpark

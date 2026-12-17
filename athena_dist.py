@@ -14,8 +14,21 @@ Ports and improves all low-latency / high-throughput tricks for Strix Halo clust
   - Dynamic per-token expert load balancing + custom ownership tables
   - Safe SSH PeerProcess launcher with automatic repo sync, port readiness wait, and guaranteed cleanup
 """
-import concurrent.futures, os, shlex, socket, struct, subprocess, sys, threading, time
+import concurrent.futures, ctypes, os, shlex, socket, struct, subprocess, sys, threading, time
 import numpy as np
+
+_FAST_EXCHANGE = None
+try:
+    _fast_so = os.path.join(os.path.dirname(os.path.realpath(__file__)), "build", "libathena_fast.so")
+    if os.path.isfile(_fast_so) and os.environ.get("ATHENA_C_FAST", "1") != "0":
+        _flib = ctypes.CDLL(_fast_so)
+        _fx = _flib.c_exchange_raw
+        _fx.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, ctypes.c_double]
+        _fx.restype = ctypes.c_int
+        _FAST_EXCHANGE = _fx
+except Exception:
+    _FAST_EXCHANGE = None
 
 DEFAULT_PORT = int(os.environ.get("ATHENA_DIST_PORT", "7741"))
 DEFAULT_PEER = os.environ.get("ATHENA_PEER", "<ip>")
@@ -188,6 +201,9 @@ class Link:
             if s is not ctrl:
                 _tune_sock(s)
                 s.settimeout(timeout)
+        self._fd0 = self.data[0].fileno() if len(self.data) >= 1 else -1
+        self._fd1 = self.data[1].fileno() if len(self.data) >= 2 else -1
+        self._data_timeout = float(timeout) if timeout is not None else 0.0
 
     @property
     def n_cables(self):
@@ -413,10 +429,22 @@ class Link:
     # ---- raw full-duplex exchange (auto-striped across 2 cables when >= 8 KiB) -----------
     def exchange_raw(self, tx_mv, rx_mv):
         """Zero-header fixed-size full-duplex exchange (1 cable < 8 KiB, 2 cables >= 8 KiB).
-        Zero-thread fast path up to 256 KiB on 2 cables (<= 128 KiB/socket); persistent thread pool above."""
+        Uses GIL-free interleaved C fastpath when libathena_fast.so is built; pure-Python fallback otherwise."""
         n = len(tx_mv)
         if len(rx_mv) != n:
             raise ValueError(f"athena_dist: exchange_raw size mismatch ({n} != {len(rx_mv)})")
+        if _FAST_EXCHANGE is not None and self._fd0 >= 0 and n < SPLIT_MIN_BYTES * 2:
+            use2 = (self._fd1 >= 0 and n >= STRIPE_MIN_BYTES)
+            mid = ((n // 2) & ~63) if use2 else 0
+            tx_p = ctypes.addressof(ctypes.c_char.from_buffer(tx_mv))
+            rx_p = ctypes.addressof(ctypes.c_char.from_buffer(rx_mv))
+            rc = _FAST_EXCHANGE(self._fd0, self._fd1 if use2 else -1, tx_p, rx_p, n, mid,
+                                1 if self.spin else 0, self._data_timeout)
+            if rc == 0:
+                return
+            if rc == -110:  # ETIMEDOUT
+                raise socket.timeout("athena_dist: timed out waiting for peer")
+            raise ConnectionError(f"athena_dist: c_exchange_raw failed (rc={rc})")
         if len(self.data) >= 2 and n >= STRIPE_MIN_BYTES and n < SPLIT_MIN_BYTES * 2:
             mid = (n // 2) & ~63
             s0, s1 = self.data[0], self.data[1]

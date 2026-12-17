@@ -776,6 +776,7 @@ class DeepSeekV41:
         self._unhit_queue = collections.OrderedDict()
         self._step_touched = set()
         self._prev_step_touched = set()
+        self._slot_ptrs = np.zeros((hp["n_layers"], hp["n_routed"], 6), dtype=np.uint64)
         # Opt-in fast (lossy) mode flags — ALL strictly OFF by default (default path is 100% bit-exact!).
         self._fast_cold_skip = os.environ.get("ATHENA_FAST_COLD_SKIP", "0") not in ("", "0")
         self._fast_cold_max_w = float(os.environ.get("ATHENA_FAST_COLD_MAX_W", "2.0"))
@@ -1480,6 +1481,7 @@ class DeepSeekV41:
                 self._exp_preloaded.discard(victim)
                 sl = self.exp_cache.pop(victim, None)
                 if sl is not None:
+                    self._slot_ptrs[victim[0], victim[1], 0] = 0
                     self._exp_freq.pop(victim, None)
                     self._exp_last.pop(victim, None)
                     return sl
@@ -1510,6 +1512,7 @@ class DeepSeekV41:
                 break
         if best_k is not None:
             sl = self.exp_cache.pop(best_k)
+            self._slot_ptrs[best_k[0], best_k[1], 0] = 0
             self._exp_freq.pop(best_k, None)
             self._exp_last.pop(best_k, None)
             self._exp_preloaded.discard(best_k)
@@ -1518,6 +1521,7 @@ class DeepSeekV41:
         for k, sl in self.exp_cache.items():
             if pinned and k in pinned:
                 continue
+            self._slot_ptrs[k[0], k[1], 0] = 0
             self._exp_freq.pop(k, None)
             self._exp_last.pop(k, None)
             self._exp_preloaded.discard(k)
@@ -1644,6 +1648,8 @@ class DeepSeekV41:
                         self.pf_lens_used += 1
                     self._exp_preloaded.discard(key)
                     self._unhit_queue.pop(key, None)
+                    if key not in self._pf_keys and key not in self._pf_lens_keys:
+                        self._slot_ptrs[L, eid] = (sl[6], sl[7], sl[8], sl[9], sl[10], sl[11])
                 else:
                     ready[i] = False
                     pending.append((i, key, (sl, fut)))
@@ -1660,6 +1666,8 @@ class DeepSeekV41:
                 if not is_prefill:
                     self.exp_cache.move_to_end(key)
                     self._exp_freq[key] = min(self._exp_freq.get(key, 1) + 1, 64)
+                    if key not in self._pf_keys:
+                        self._slot_ptrs[L, eid] = (slot[6], slot[7], slot[8], slot[9], slot[10], slot[11])
                 self.exp_hits += 1
                 out[i] = slot
             else:
@@ -1692,14 +1700,18 @@ class DeepSeekV41:
         if not misses and not pending:
             return out, ready, None
         miss_futs = [self.io_pool.submit(self._fill_expert_slot, L, eid, sl) for eid, sl in misses]
-        return out, ready, (miss_futs, pending)
+        cached_misses = [(L, eid, sl) for eid, sl in misses if (L, eid) in self.exp_cache] if not is_prefill else []
+        return out, ready, (miss_futs, pending, cached_misses)
 
     def _fetch_experts_wait(self, wait_state):
         if wait_state is None:
             return
-        miss_futs, pending = wait_state
+        miss_futs, pending, cached_misses = wait_state
         for f in miss_futs:
             f.result()
+        for L_m, eid_m, sl_m in cached_misses:
+            if (L_m, eid_m) in self.exp_cache and (L_m, eid_m) not in self._pf_keys:
+                self._slot_ptrs[L_m, eid_m] = (sl_m[6], sl_m[7], sl_m[8], sl_m[9], sl_m[10], sl_m[11])
         for _i, key, (sl, fut) in pending:
             fut.result()
             self.exp_cache[key] = sl
@@ -1710,6 +1722,8 @@ class DeepSeekV41:
                 self.pf_lens_used += 1
             self._exp_preloaded.discard(key)
             self._unhit_queue.pop(key, None)
+            if key not in self._pf_keys and key not in self._pf_lens_keys:
+                self._slot_ptrs[key[0], key[1]] = (sl[6], sl[7], sl[8], sl[9], sl[10], sl[11])
 
     def _fetch_experts_parallel(self, L, eids, is_prefill=False, counts=None):
         """Fetch local experts for layer L: hits & in-flight prefetches are instant, cold misses read in parallel.
