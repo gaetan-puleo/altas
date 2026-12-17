@@ -725,6 +725,12 @@ class DeepSeekV41:
         self._free_exp_slots = []
         self.exp_hits = 0
         self.exp_misses = 0
+        self._read_events = 0
+        self._read_unique = set()
+        self._rereads = 0
+        self._pf_keys = set()
+        self._pf_rereads = 0
+        self._pf_hits = 0
         asym, asym_name = load_owners_asym(self.path, hp["n_layers"], hp["n_routed"])
         if asym is not None and self.world == 2:
             self.hot_owner = asym
@@ -1320,39 +1326,33 @@ class DeepSeekV41:
         print(f"[rank {self.rank}] preloaded {len(my_keys)} hot experts ({gb:.1f} GiB at {gb/dt:.2f} GB/s)", file=sys.stderr, flush=True)
 
     def _evict_lfu_lru(self, pinned=None):
-        """Frequency-aware second-chance LFU-LRU eviction: protects universal multilingual core experts
-        and active language-specific experts while evicting the coldest boundary victim."""
-        # On 1 machine there is no per-layer allreduce sync, so drain queued GPU work before reusing an evicted slot.
+        """Predict future reuse by LFU-LRU sampled replacement: evict the least-frequently-used expert
+        among the oldest 128 entries (ties broken by LRU order), without rotating/aging the whole cache."""
         if self.world == 1:
             self.gpu.finish()
-        n = len(self.exp_cache)
         best_k = None
-        best_f = 1 << 30
-        for _ in range(min(n, 64)):
-            k, sl = self.exp_cache.popitem(last=False)
+        best_score = None
+        idx = 0
+        for k, sl in self.exp_cache.items():
             if pinned and k in pinned:
-                self.exp_cache[k] = sl
                 continue
             f = self._exp_freq.get(k, 1)
-            if f <= 1:
-                self._exp_freq.pop(k, None)
-                return sl
-            nf = f - 1
-            self._exp_freq[k] = nf
-            self.exp_cache[k] = sl
-            if nf < best_f:
-                best_f = nf
+            score = (f, idx)
+            if best_score is None or score < best_score:
+                best_score = score
                 best_k = k
+            idx += 1
+            if idx >= 128:
+                break
         if best_k is not None:
             sl = self.exp_cache.pop(best_k)
             self._exp_freq.pop(best_k, None)
             return sl
-        for _ in range(len(self.exp_cache)):
-            k, sl = self.exp_cache.popitem(last=False)
+        for k, sl in self.exp_cache.items():
             if pinned and k in pinned:
-                self.exp_cache[k] = sl
                 continue
             self._exp_freq.pop(k, None)
+            self.exp_cache.pop(k)
             return sl
         return self._alloc_expert_slot()
 
@@ -1420,16 +1420,27 @@ class DeepSeekV41:
                     self._pf_tmp_slots.append((*views, *(v.ctypes.data for v in views)))
         return self._pf_tmp_slots
 
-    def _fetch_experts_parallel(self, L, eids, is_prefill=False):
+    def _fetch_experts_parallel(self, L, eids, is_prefill=False, counts=None):
         """Fetch local experts for layer L: hits & in-flight prefetches are instant, cold misses read in parallel.
         When is_prefill=True and the decode cache is full, cold prefill misses stream into a reusable scratch ring
-        instead of evicting hot decode experts."""
+        instead of evicting hot decode experts; the top `ATHENA_PREFILL_ADMIT` cold experts (ranked by how many
+        prompt tokens selected them) are instead admitted to the cache to predict reuse during decode/turns."""
         out = [None] * len(eids)
         misses = []
         pending = []
         pinned = {(L, eid) for eid in eids}
         pf_tmp = None
         pf_tmp_i = 0
+        admit_set = set()
+        budget = int(getattr(self, "_pf_admit_left", 0))
+        if is_prefill and budget > 0:
+            cand = [i for i, eid in enumerate(eids)
+                    if (L, eid) not in self.exp_cache and (L, eid) not in self._prefetch_futs]
+            if counts is not None and len(counts) == len(eids):
+                cand.sort(key=lambda i: (-int(counts[i]), i))
+            admit_idx = cand[:budget]
+            admit_set = {eids[i] for i in admit_idx}
+            self._pf_admit_left = budget - len(admit_idx)
         for i, eid in enumerate(eids):
             key = (L, eid)
             pf = self._prefetch_futs.pop(key, None)
@@ -1438,6 +1449,8 @@ class DeepSeekV41:
                 continue
             slot = self.exp_cache.get(key)
             if slot is not None:
+                if key in self._pf_keys:
+                    self._pf_hits += 1
                 if not is_prefill:
                     self.exp_cache.move_to_end(key)
                     self._exp_freq[key] = min(self._exp_freq.get(key, 1) + 1, 64)
@@ -1445,7 +1458,16 @@ class DeepSeekV41:
                 out[i] = slot
             else:
                 self.exp_misses += 1
-                if is_prefill and self._cache_is_full():
+                if is_prefill:
+                    self._pf_keys.add(key)
+                self._read_events += 1
+                if key in self._read_unique:
+                    self._rereads += 1
+                    if key in self._pf_keys:
+                        self._pf_rereads += 1
+                else:
+                    self._read_unique.add(key)
+                if is_prefill and eid not in admit_set and self._cache_is_full():
                     if pf_tmp is None:
                         pf_tmp = self._get_pf_tmp_slots(32)
                     if pf_tmp_i < len(pf_tmp):
@@ -1456,7 +1478,8 @@ class DeepSeekV41:
                         continue
                 slot = self._acquire_expert_slot(pinned=pinned)
                 self.exp_cache[key] = slot
-                self._exp_freq[key] = 1
+                cnt = int(counts[i]) if (counts is not None and i < len(counts)) else 0
+                self._exp_freq[key] = min(64, 1 + cnt) if cnt > 0 else 1
                 out[i] = slot
                 misses.append((eid, slot))
         if len(misses) == 1:

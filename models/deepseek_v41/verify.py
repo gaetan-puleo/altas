@@ -289,7 +289,7 @@ class VerifyRunner:
 
         if os.environ.get("ATHENA_PROFILE") == "1":
             profile = True
-        T = {"engram": 0.0, "read": 0.0, "attn": 0.0, "comp_idx": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0, "head": 0.0}
+        T = {"engram": 0.0, "read": 0.0, "attn": 0.0, "comp_idx": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0, "gpu_wait": 0.0, "net": 0.0, "head": 0.0}
         eng_all = [m.engram_hasher.step(tid) for tid in token_ids]
         emb = (m.embed_u16[token_ids].astype(np.uint32) << 16).view(np.float32)
         self.h0[:K] = emb[:, None, :]
@@ -463,7 +463,10 @@ class VerifyRunner:
             t0 = time.perf_counter()
             if m.world > 1:
                 g.finish()
+                tg = time.perf_counter()
+                T["gpu_wait"] += tg - t0
                 m.link.exchange_raw(tx_ar, rx_ar)
+                T["net"] += time.perf_counter() - tg
             else:
                 g.barrier()
             T["allred"] += time.perf_counter() - t0
@@ -584,7 +587,10 @@ class VerifyRunner:
             t0 = time.perf_counter()
             if m.world > 1:
                 g.finish()
+                tg = time.perf_counter()
+                T["gpu_wait"] += tg - t0
                 m.link.exchange_raw(tx_ar, rx_ar)
+                T["net"] += time.perf_counter() - tg
             T["allred"] += time.perf_counter() - t0
 
             g.graph_launch(gr4)

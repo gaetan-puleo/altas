@@ -683,7 +683,7 @@ class PrefillRunner:
                 uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
                 n_all = len(lt); self.g_idx[:n_all] = lt
                 tr0 = time.perf_counter()
-                slots = m._fetch_experts_parallel(L, uniq_e.tolist(), is_prefill=True)
+                slots = m._fetch_experts_parallel(L, uniq_e.tolist(), is_prefill=True, counts=counts.tolist())
                 T["read"] += time.perf_counter() - tr0
                 ord_t = np.argsort(lt, kind="stable"); lt_s = lt[ord_t]
                 t_cnt = np.bincount(lt_s, minlength=M_full).astype(np.uint32)
@@ -830,6 +830,7 @@ class PrefillRunner:
         enc_layers = hp["n_layers"] // 2  # 20 encoder layers (0..19), 20 decoder layers (20..39)
 
         T = {"engram": 0.0, "read": 0.0, "hc": 0.0, "attn": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0}
+        m._pf_admit_left = max(0, int(os.environ.get("ATHENA_PREFILL_ADMIT", "512")))
         m.engram_hasher.reset()
         eng_all = np.stack([m.engram_hasher.step(tid) for tid in token_ids], axis=0)
 
@@ -1104,7 +1105,7 @@ class PrefillRunner:
                 n_all = len(lt)
                 self.g_idx[:n_all] = lt
                 tr0 = time.perf_counter()
-                slots = m._fetch_experts_parallel(L, uniq_e.tolist(), is_prefill=True)
+                slots = m._fetch_experts_parallel(L, uniq_e.tolist(), is_prefill=True, counts=counts.tolist())
                 T["read"] += time.perf_counter() - tr0
 
                 # Vectorized per-token reduction table (0.04 ms vs 2.1 ms Python loop!)
