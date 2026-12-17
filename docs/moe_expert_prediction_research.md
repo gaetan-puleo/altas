@@ -296,6 +296,17 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
 - `feed_main_k(..., sync=False)` asynchrone recouvert par `vf.commit()` contigu (`feed` : `0,73 → 0,27 ms`, `commit_rew` : `0,19 → 0,14 ms`) + `m.gpu.finish()` avant copie CPU dans `DS41KVSlot.copy_from_active()`.
 - Total DSpark (`draft + feed + commit`) : **`10,38 ms → 8,50 ms`** (`−1,88 ms/step`, `−18,1 %`), **100 % bit-exact** (`191/192` Top-1, `64/64` préfixe identique prose FR & code Python).
 
+#### 3.5.9 DSpark v2 & VerifyRunner Multi-Expert (`head_asm.py`, `dspark.py`, `verify.py`, `batch.py`, `model.py` — 100 % lossless, commits `58445ad`..`907ab5e`)
+- **`k_head_i4_t5` saturé (`head_asm.py`)** : diagnostic `noarith` (`747 µs`, `222 GB/s`) prouvant que `k_head_i4_t5` (`1 074 µs`, `154 GB/s`) était borné par les 200 `gload(128)` L0 de `xv` et 896 VALU/step → réécriture `v_dot2_f32_f16` + LUT 1 Ko LDS `f16x2` + staging LDS 2,5 Ko partagé entre les 4 waves + double-buffering poids (`95 VGPRs` ≤ 96) → **`1 074 µs → 765 µs`** (`216,7 GB/s`, à **2,4 %** de la borne `loads-only`).
+- **`k_top_filter_batch` & `k_argmax_batch` vectorisés `4× gload(128)` (`head_asm.py`)** : `112 µs → 30–50 µs` et `91 µs → 49 µs` (100 % bit-exact, accélère à la fois DSpark et `verify_sample_speculative`).
+- **PM4 graphs `feed_main_k(K=1..6)` + `exchange_raw` `f32/i32` (`k_cap=64`, `512 B` vs `4 096 B` `exchange_bytes`) + coupe précoce `SpecPilot` en lockstep dans `draft()`** : `0,0 %` de drafts gaspillés (`321/321`), `mk` `1,10 → 0,54 ms`, `feed` `0,27 → 0,10 ms` (`sync=False`), **`t_draft` `7,95 → 5,31 ms`**.
+- **`SpecPilot v2` `q_tok`-aware (5 buckets `<0,22 / 0,42 / 0,65 / 0,85`)** : à `T>0`, `eff_conf = sqrt(conf * q_tok)` sépare les tirages de queue (`q_tok < 0,15` : `17–23 %` acc → coupés avant `verify`, `−40 %` de misses SSD inutiles sur `T=1.0` warm) des tirages confiants (`q_tok ≥ 0,70` : `84–93 %` acc) et débloque les chaînes profondes `K=5, 6` (`4,48–5,29 tok/step`). A/B `ATHENA_DSPARK_HEAD=i6` vs `i4` : `i6` gagne ~1 % d'acceptation mais coûte `+0,9 ms/step` → `i4` conservé par défaut (`i6` opt-in).
+- **Multi-expert `k_p8_5120_t{2..4}_me` / `k_p8_2304_t{2..4}_me` + compresseur batché `k_bf16_gemv_t{K}` dans `verify.py` & `dspark.py`** : remplace 18–36 lancements/couche par 1 dispatch/taille (`moe` `7,9 → 6,0 ms`, `attn` `1,55 → 1,0 ms`, `comp_idx` `1,45 → 0,90 ms` à `K=6`) + correctif `fused_attn=False` pour le batching concurrent `B ≥ 2` dans `batch.py`.
+- **Résultats unprofiled (100 % lossless, `191/192` TF Top-1)** :
+  - Python Dijkstra chaud (`T=0.0`, 117 tok) : **`39,42 → 47,13 tok/s`** (`2,48 s`, reproductible `47,13 / 47,11`).
+  - Suite 3 domaines (`fr_prose` + `py_code` + `physics`) : chaud `T=0.0` **`32,06 tok/s`** (`t_draft = 5,40 ms`), froid `T=1.0` **`20,18 tok/s`**, `B=2` concurrent validé.
+  - Note `tbrelay` : `/dev/tbstream{0,1}` sont `root:root 0600` (`NO_SUDO`), et le profil `verify` a montré que `net` (80 all-reduces USB4) ne coûte que `11,1–13,4 ms/step` (`~139–167 µs`/AR). Note tree drafting 2 branches : rejeté par le modèle de coût MoE (`+12,7 ms`/ligne exige `p(top-2) > 0,39`).
+
 ---
 
 ## 4. Papiers DeepSeek-V4 / V4.1 / CED / Engram / DSpark
