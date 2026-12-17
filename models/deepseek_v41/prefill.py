@@ -122,6 +122,10 @@ class PrefillRunner:
             )
             self._has_v2_me = ("k_wmma_mxfp4_v2_me" in g.kernels) and ("k_wmma_mxfp4_v2" in g.kernels)
             self._has_comp_multi = ("k_comp_merge2_multi" in g.kernels)
+            self._has_mqa_bf16 = all(k in g.kernels for k in ("k_wmma_mqa_bf16_32h", "k_f32_to_bf16_rn", "k_deq_fp4_512_bf16"))
+            self.kvn_bf = _alloc((B + hp["window"], hd), np.uint16, MEM_CACHED)
+            self.comp_bf = _alloc((B, hd), np.uint16, MEM_CACHED)
+            self._comp_bf_key = None
             self.cm_k0_p = _alloc(B // 2 + 1, np.uint64, MEM_CACHED)
             self.cm_s0_p = _alloc(B // 2 + 1, np.uint64, MEM_CACHED)
             self.cm_ti   = _alloc(B // 2 + 1, np.uint32, MEM_CACHED)
@@ -360,8 +364,9 @@ class PrefillRunner:
                 g.barrier()
                 return b1, bw, bp1, bpt1, bp2, bpt2
 
-            # Multi-expert batched path (1 launch each for cnt==1, cnt==2,3,4, and cnt==5..64 + gemm_128 for >=65!)
-            n1 = 0; nw = 0; big_e = []
+            # Multi-expert batched path (measured optimal split on gfx1151:
+            # cnt==1 -> w1w3_me/w2_me; cnt==2..4 -> p8_me; cnt==5..16 -> v3_me; cnt==17..64 -> v2_me; cnt>=65 -> v2!)
+            n1 = 0; nw_s = []; nw_m = []; big_e = []
             p8_g = {2: [], 3: [], 4: []}
             for i in range(e0, e1):
                 sl = slots_all[i]; s0 = st_list[i]; cnt = ct_list[i]
@@ -374,15 +379,23 @@ class PrefillRunner:
                     n1 += 1
                 elif cnt <= 4:
                     p8_g[cnt].append((sl, s0, lt_list[s0:s0 + cnt]))
+                elif cnt <= 16:
+                    nw_s.append((sl, s0, cnt))
                 elif cnt <= 64:
-                    kw = bw + nw; kw1 = 2 * kw
-                    xp = ex_b + s0 * dim * 2
-                    self.wm_a1[kw1] = xp; self.wm_w1[kw1] = sl[6]; self.wm_s1[kw1] = sl[7]; self.wm_c1[kw1] = e1_b + s0 * inter * 4; self.wm_m1[kw1] = cnt
-                    self.wm_a1[kw1 + 1] = xp; self.wm_w1[kw1 + 1] = sl[8]; self.wm_s1[kw1 + 1] = sl[9]; self.wm_c1[kw1 + 1] = e3_b + s0 * inter * 4; self.wm_m1[kw1 + 1] = cnt
-                    self.wm_a2[kw] = hab_b + s0 * inter * 2; self.wm_w2[kw] = sl[10]; self.wm_s2[kw] = sl[11]; self.wm_c2[kw] = eo_b + s0 * dim * 4; self.wm_m2[kw] = cnt
-                    nw += 1
+                    nw_m.append((sl, s0, cnt))
                 else:
                     big_e.append((sl, s0, cnt))
+
+            # Pack contiguous WMMA-ME tables: [v3_me (cnt 5..16) | v2_me (cnt 17..64)]
+            nw_v3 = len(nw_s); nw_v2 = len(nw_m); nw = nw_v3 + nw_v2
+            kw_cur = bw
+            for sl, s0, cnt in nw_s + nw_m:
+                kw1 = 2 * kw_cur
+                xp = ex_b + s0 * dim * 2
+                self.wm_a1[kw1] = xp; self.wm_w1[kw1] = sl[6]; self.wm_s1[kw1] = sl[7]; self.wm_c1[kw1] = e1_b + s0 * inter * 4; self.wm_m1[kw1] = cnt
+                self.wm_a1[kw1 + 1] = xp; self.wm_w1[kw1 + 1] = sl[8]; self.wm_s1[kw1 + 1] = sl[9]; self.wm_c1[kw1 + 1] = e3_b + s0 * inter * 4; self.wm_m1[kw1 + 1] = cnt
+                self.wm_a2[kw_cur] = hab_b + s0 * inter * 2; self.wm_w2[kw_cur] = sl[10]; self.wm_s2[kw_cur] = sl[11]; self.wm_c2[kw_cur] = eo_b + s0 * dim * 4; self.wm_m2[kw_cur] = cnt
+                kw_cur += 1
 
             # Pack p8_t{2,3,4}_me tables
             p8_runs = []
@@ -409,13 +422,17 @@ class PrefillRunner:
                 i1 = 2 * b1
                 g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1),
                          [self.me_w13[i1:], self.me_s13[i1:], self.me_x13[i1:], self.me_y13[i1:], inter, dim])
-            if nw:
+            if nw_v3:
                 iw = 2 * bw
+                g.launch("k_wmma_mxfp4_v3_me", ((inter + 63) // 64, 1, 2 * nw_v3), (128, 1, 1),
+                         [self.wm_a1[iw:], self.wm_w1[iw:], self.wm_s1[iw:], self.wm_c1[iw:], self.wm_m1[iw:], inter, dim])
+            if nw_v2:
+                iw = 2 * (bw + nw_v3)
                 if self._has_v2_me:
-                    g.launch("k_wmma_mxfp4_v2_me", ((inter + 127) // 128, 1, 2 * nw), (256, 1, 1),
+                    g.launch("k_wmma_mxfp4_v2_me", ((inter + 127) // 128, 1, 2 * nw_v2), (256, 1, 1),
                              [self.wm_a1[iw:], self.wm_w1[iw:], self.wm_s1[iw:], self.wm_c1[iw:], self.wm_m1[iw:], inter, dim])
                 else:
-                    g.launch("k_wmma_mxfp4_v3_me", ((inter + 63) // 64, 1, 2 * nw), (128, 1, 1),
+                    g.launch("k_wmma_mxfp4_v3_me", ((inter + 63) // 64, 1, 2 * nw_v2), (128, 1, 1),
                              [self.wm_a1[iw:], self.wm_w1[iw:], self.wm_s1[iw:], self.wm_c1[iw:], self.wm_m1[iw:], inter, dim])
             for cnt_r, r_o1, rn1c, r_ot1, _ro2, _rn2c, _rot2 in p8_runs:
                 g.launch(f"k_p8_5120_t{cnt_r}_me", ((inter + 31) // 32, rn1c, 1), (128, 1, 1),
@@ -445,13 +462,17 @@ class PrefillRunner:
             if n1:
                 g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1),
                          [self.me_w2[b1:], self.me_s2[b1:], self.me_x2[b1:], self.me_y2[b1:], dim, inter])
-            if nw:
+            if nw_v3:
+                g.launch("k_wmma_mxfp4_v3_me", ((dim + 63) // 64, 1, nw_v3), (128, 1, 1),
+                         [self.wm_a2[bw:], self.wm_w2[bw:], self.wm_s2[bw:], self.wm_c2[bw:], self.wm_m2[bw:], dim, inter])
+            if nw_v2:
+                bw2 = bw + nw_v3
                 if self._has_v2_me:
-                    g.launch("k_wmma_mxfp4_v2_me", ((dim + 127) // 128, 1, nw), (256, 1, 1),
-                             [self.wm_a2[bw:], self.wm_w2[bw:], self.wm_s2[bw:], self.wm_c2[bw:], self.wm_m2[bw:], dim, inter])
+                    g.launch("k_wmma_mxfp4_v2_me", ((dim + 127) // 128, 1, nw_v2), (256, 1, 1),
+                             [self.wm_a2[bw2:], self.wm_w2[bw2:], self.wm_s2[bw2:], self.wm_c2[bw2:], self.wm_m2[bw2:], dim, inter])
                 else:
-                    g.launch("k_wmma_mxfp4_v3_me", ((dim + 63) // 64, 1, nw), (128, 1, 1),
-                             [self.wm_a2[bw:], self.wm_w2[bw:], self.wm_s2[bw:], self.wm_c2[bw:], self.wm_m2[bw:], dim, inter])
+                    g.launch("k_wmma_mxfp4_v3_me", ((dim + 63) // 64, 1, nw_v2), (128, 1, 1),
+                             [self.wm_a2[bw2:], self.wm_w2[bw2:], self.wm_s2[bw2:], self.wm_c2[bw2:], self.wm_m2[bw2:], dim, inter])
             for cnt_r, _ro1, _rn1c, _rot1, r_o2, rn2c, r_ot2 in p8_runs:
                 g.launch(f"k_p8_2304_t{cnt_r}_me", ((dim + 31) // 32, rn2c, 1), (128, 1, 1),
                          [self.p8_w2[r_o2:], self.p8_s2[r_o2:], self.p8_x2[r_o2:], self.p8_y2[r_o2:], self.p8_t2[r_ot2:], inter, dim, dim])
@@ -505,7 +526,9 @@ class PrefillRunner:
         if convert_x:
             g.launch("k_f32_to_bf16", ((M_pad * K + 511) // 512, 1, 1), (256, 1, 1), [x_f32, self.x_bf, M_pad * K])
             g.barrier()
-        if M_pad <= 128 and (N % 64 == 0) and N <= 5120:
+        if (M_pad % 128 == 0) and (N % 128 == 0):
+            g.launch("k_wmma_fp8_gemm", (N // 128, M_pad // 128, 1), (256, 1, 1), [self.x_bf, w, y_f32, M_pad, N, K])
+        elif M_pad <= 128 and (N % 64 == 0) and N <= 5120:
             g.launch("k_wmma_fp8_gemm_64", ((N + 63) // 64, (M_pad + 63) // 64, 1), (128, 1, 1), [self.x_bf, w, y_f32, M_pad, N, K])
         else:
             g.launch("k_wmma_fp8_v2", ((N + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.x_bf, w, y_f32, M_pad, N, K])
@@ -566,6 +589,7 @@ class PrefillRunner:
 
     def _prefill_compress_r2(self, L, d, xn_f32, M_loc, M_pad, pos_start, M_full, M0, M1, is_sp):
         """Run official DeepSeek-V4.1 Compressor(ratio=2) softmax-gated pair pooling + Indexer K for Encoder L in (2,8,14)!"""
+        self._comp_bf_key = None
         m = self.m; g = self.g; hp = m.hp
         dim, hd, ihd = hp["dim"], hp["head_dim"], hp["index_head_dim"]
         eps_bits = _fbits(hp["norm_eps"])
@@ -739,8 +763,22 @@ class PrefillRunner:
                     if ntk > 0: idxs_np[ti, nw:nw + ntk] = tk + delta_s
                     nidxs_np[ti] = nw + ntk
 
-        g.launch("k_wmma_mqa_2kv_batch", (nh_cur // 16, um, 1), (128, 1, 1),
-                 [q_buf, kv_win_buf, shared_comp_kv, sink_buf, self.dsa_idxs, self.dsa_n_idxs, ao_buf, nh_cur, self.dsa_idx_stride, split_at, attn_scale])
+        if self._has_mqa_bf16 and (nh_cur % 32 == 0) and split_at <= self.kvn_bf.shape[0]:
+            n_cmp = min(self.comp_bf.shape[0], (pos_u + um) // ratio) if ratio > 0 else 0
+            g.launch("k_f32_to_bf16_rn", ((split_at * hd + 511) // 512, 1, 1), (256, 1, 1),
+                     [kv_win_buf, self.kvn_bf, split_at * hd])
+            if n_cmp > 0:
+                c_tag = (id(shared_comp_kv), n_cmp)
+                if self._comp_bf_key != c_tag:
+                    g.launch("k_deq_fp4_512_bf16", (n_cmp, 1, 1), (32, 1, 1), [shared_comp_kv, self.comp_bf])
+                    self._comp_bf_key = c_tag
+            g.barrier()
+            g.launch("k_wmma_mqa_bf16_32h", (nh_cur // 32, um, 1), (256, 1, 1),
+                     [q_buf, self.kvn_bf, self.comp_bf, sink_buf, self.dsa_idxs, self.dsa_n_idxs, ao_buf,
+                      nh_cur, self.dsa_idx_stride, split_at, attn_scale])
+        else:
+            g.launch("k_wmma_mqa_2kv_batch", (nh_cur // 16, um, 1), (128, 1, 1),
+                     [q_buf, kv_win_buf, shared_comp_kv, sink_buf, self.dsa_idxs, self.dsa_n_idxs, ao_buf, nh_cur, self.dsa_idx_stride, split_at, attn_scale])
         if need_sync:
             g.finish()
         else:
@@ -864,6 +902,7 @@ class PrefillRunner:
         _S = {"e_eng": 0.0, "e_wkv": 0.0, "e_comp": 0.0, "e_h0": 0.0, "e_h1n": 0.0, "e_attn": 0.0,
               "e_ffn": 0.0, "e_ex1": 0.0, "e_mpk": 0.0, "e_mrd": 0.0, "e_mgpu": 0.0, "e_ex2": 0.0, "ced": 0.0}
         _dsa_built = False
+        _swa_built = False
         # Async Engram NVMe prefetch: kick L1 BEFORE Layer 0 (hides 100% behind L0!), and L14 right after L1!
         _eng_futs = {}
         _eng_layers = [Li for Li in range(enc_layers) if m.layers[Li]["has_engram"]]
@@ -978,6 +1017,28 @@ class PrefillRunner:
                                            x_u, self.qrn_f32, um, pos_start + u0, nh, sp_comp_kv, sp_idx_k, sp_idx_ks,
                                            sp_cand[ub_i], sp_topk[ub_i], need_sync=(n_ub > 1), reuse_idxs=(_dsa_built and n_ub == 1))
                     _dsa_built = True
+                elif self._has_mqa_bf16 and (nh % 32 == 0) and (kv_off_u + um) <= self.kvn_bf.shape[0]:
+                    split_at = kv_off_u + um
+                    if not (_swa_built and n_ub == 1):
+                        idxs_np = self.dsa_idxs[:um]
+                        nidxs_np = self.dsa_n_idxs[:um]
+                        ar = self._dsa_ar
+                        for ti in range(um):
+                            k_end = kv_off_u + ti + 1
+                            nw = win if k_end >= win else k_end
+                            idxs_np[ti, :nw] = ar[k_end - nw:k_end]
+                            nidxs_np[ti] = nw
+                        _swa_built = True
+                    g.launch("k_f32_to_bf16_rn", ((split_at * hd + 511) // 512, 1, 1), (256, 1, 1),
+                             [kv_ptr_u, self.kvn_bf, split_at * hd])
+                    g.barrier()
+                    g.launch("k_wmma_mqa_bf16_32h", (nh // 32, um, 1), (256, 1, 1),
+                             [self.sp_q, self.kvn_bf, self.comp_bf, sw["attn_sink"], self.dsa_idxs, self.dsa_n_idxs, self.sp_ao,
+                              nh, self.dsa_idx_stride, split_at, attn_scale])
+                    if n_ub > 1:
+                        g.finish()
+                    else:
+                        g.barrier()
                 else:
                     g.launch("k_wmma_causal_win_attn", (nh, (um + 15) // 16, 1), (128, 1, 1),
                              [self.sp_q, kv_ptr_u, sw["attn_sink"], self.sp_ao, um, nh, win, attn_scale, kv_off_u])
@@ -990,7 +1051,10 @@ class PrefillRunner:
                 g.barrier()
                 g.launch("k_f32_to_bf16", ((upad * wob_k + 511) // 512, 1, 1), (256, 1, 1), [self.sp_woa, self.x_bf, upad * wob_k])
                 g.barrier()
-                g.launch("k_wmma_fp8_v2", ((wob_n + 127) // 128, (upad + 63) // 64, 1), (256, 1, 1), [self.x_bf, wob_w, sub_u, upad, wob_n, wob_k])
+                if (upad % 128 == 0) and (wob_n % 128 == 0):
+                    g.launch("k_wmma_fp8_gemm", (wob_n // 128, upad // 128, 1), (256, 1, 1), [self.x_bf, wob_w, sub_u, upad, wob_n, wob_k])
+                else:
+                    g.launch("k_wmma_fp8_v2", ((wob_n + 127) // 128, (upad + 63) // 64, 1), (256, 1, 1), [self.x_bf, wob_w, sub_u, upad, wob_n, wob_k])
                 g.barrier()
             _S["e_attn"] += time.perf_counter() - ta_q
             T["attn"] += time.perf_counter() - t0 - dt_halo
@@ -1011,14 +1075,21 @@ class PrefillRunner:
             g.launch("k_wmma_bf16_gemm", ((hp["n_routed"] + 127) // 128, M_pad // 128, 1), (256, 1, 1), [self.sp_xn_bf_tx, d["gate_w"], self.gate_f32, M_pad, hp["n_routed"], dim])
             fence_g = g.submit()
             w1, n1, k1 = sw["sh_w1"]; w3, n3, k3 = sw["sh_w3"]; w2, n2, k2 = sw["sh_w2"]
-            g.launch("k_wmma_fp8_v2", ((n1 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w1, self.sp_sh1, M_pad, n1, k1])
-            g.launch("k_wmma_fp8_v2", ((n3 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w3, self.sp_sh3, M_pad, n3, k3])
+            if (M_pad % 128 == 0) and (n1 % 128 == 0) and (n2 % 128 == 0):
+                g.launch("k_wmma_fp8_gemm", (n1 // 128, M_pad // 128, 1), (256, 1, 1), [self.sp_xn_bf_tx, w1, self.sp_sh1, M_pad, n1, k1])
+                g.launch("k_wmma_fp8_gemm", (n3 // 128, M_pad // 128, 1), (256, 1, 1), [self.sp_xn_bf_tx, w3, self.sp_sh3, M_pad, n3, k3])
+            else:
+                g.launch("k_wmma_fp8_v2", ((n1 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w1, self.sp_sh1, M_pad, n1, k1])
+                g.launch("k_wmma_fp8_v2", ((n3 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w3, self.sp_sh3, M_pad, n3, k3])
             g.barrier()
             g.launch("k_swiglu", ((M_pad * inter + 255) // 256, 1, 1), (256, 1, 1), [self.sp_sh1, self.sp_sh3, self.sp_sha, M_pad * inter, lim_bits, _fbits(1.0)])
             g.barrier()
             g.launch("k_f32_to_bf16", ((M_pad * inter + 511) // 512, 1, 1), (256, 1, 1), [self.sp_sha, self.e_ha_bf, M_pad * inter])
             g.barrier()
-            g.launch("k_wmma_fp8_v2", ((n2 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
+            if (M_pad % 128 == 0) and (n2 % 128 == 0):
+                g.launch("k_wmma_fp8_gemm", (n2 // 128, M_pad // 128, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
+            else:
+                g.launch("k_wmma_fp8_v2", ((n2 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
             g._kick()
             g.wait(fence_g)
             dt_ffn = time.perf_counter() - t0
@@ -1177,12 +1248,14 @@ class PrefillRunner:
         enc_layers = hp["n_layers"] // 2  # 20 encoder layers (0..19), 20 decoder layers (20..39)
 
         T = {"engram": 0.0, "read": 0.0, "hc": 0.0, "attn": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0}
+        self._comp_bf_key = None
         m._pf_admit_left = max(0, int(os.environ.get("ATHENA_PREFILL_ADMIT", "512")))
         m.engram_hasher.reset()
         eng_all = np.stack([m.engram_hasher.step(tid) for tid in token_ids], axis=0)
 
         if m.world == 2 and ced and M_full >= 512:
             self._run_sp_encoder(token_ids, eng_all, T)
+            self._comp_bf_key = None
             pos_off = M_full - win
             M = win
             M_pad = win
@@ -1381,19 +1454,28 @@ class PrefillRunner:
             g.launch("k_f32_to_bf16", ((M_pad * dim + 511) // 512, 1, 1), (256, 1, 1), [self.xn_f32, self.x_bf, M_pad * dim])
             g.barrier()
             g.launch("k_wmma_bf16_gemm", ((hp["n_routed"] + 127) // 128, M_pad // 128, 1), (256, 1, 1), [self.x_bf, d["gate_w"], self.gate_f32, M_pad, hp["n_routed"], dim])
-            w1, n1, k1 = d["sh_w1"]; w3, n3, k3 = d["sh_w3"]
-            if M_pad <= 128 and (n1 % 64 == 0):
-                g.launch("k_wmma_fp8_gemm_64", ((n1 + 63) // 64, (M_pad + 63) // 64, 1), (128, 1, 1), [self.x_bf, w1, self.sh1_f32, M_pad, n1, k1])
-                g.launch("k_wmma_fp8_gemm_64", ((n3 + 63) // 64, (M_pad + 63) // 64, 1), (128, 1, 1), [self.x_bf, w3, self.sh3_f32, M_pad, n3, k3])
+            g.barrier()
+            fence_g = g.submit()
+            w1, n1, k1 = d["sh_w1"]; w3, n3, k3 = d["sh_w3"]; w2, n2, k2 = d["sh_w2"]
+            if (M_pad % 128 == 0) and (n1 % 128 == 0):
+                g.launch("k_wmma_fp8_gemm", (n1 // 128, M_pad // 128, 1), (256, 1, 1), [self.x_bf, w1, self.sh1_f32, M_pad, n1, k1])
+                g.launch("k_wmma_fp8_gemm", (n3 // 128, M_pad // 128, 1), (256, 1, 1), [self.x_bf, w3, self.sh3_f32, M_pad, n3, k3])
             else:
-                g.launch("k_wmma_fp8_gemm", ((n1 + 127) // 128, M_pad // 128, 1), (256, 1, 1), [self.x_bf, w1, self.sh1_f32, M_pad, n1, k1])
-                g.launch("k_wmma_fp8_gemm", ((n3 + 127) // 128, M_pad // 128, 1), (256, 1, 1), [self.x_bf, w3, self.sh3_f32, M_pad, n3, k3])
+                g.launch("k_wmma_fp8_v2", ((n1 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.x_bf, w1, self.sh1_f32, M_pad, n1, k1])
+                g.launch("k_wmma_fp8_v2", ((n3 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.x_bf, w3, self.sh3_f32, M_pad, n3, k3])
             g.barrier()
             n_sh = M_pad * m.local_inter
             g.launch("k_swiglu", ((n_sh + 255) // 256, 1, 1), (256, 1, 1), [self.sh1_f32, self.sh3_f32, self.sha_f32, n_sh, lim_bits, _fbits(1.0)])
             g.barrier()
-            self._wmma_fp8(d["sh_w2"], self.sha_f32, self.sub_f32, M_pad)
-            g.finish()
+            g.launch("k_f32_to_bf16", ((n_sh + 511) // 512, 1, 1), (256, 1, 1), [self.sha_f32, self.e_ha_bf, n_sh])
+            g.barrier()
+            if (M_pad % 128 == 0) and (n2 % 128 == 0):
+                g.launch("k_wmma_fp8_gemm", (n2 // 128, M_pad // 128, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
+            else:
+                g.launch("k_wmma_fp8_v2", ((n2 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
+            g.barrier()
+            g._kick()
+            g.wait(fence_g)
             T["ffn_sh"] += time.perf_counter() - t0
 
             # 5. 100% GPU Batched MoE
@@ -1501,7 +1583,7 @@ class PrefillRunner:
 
     def _packed_dsa_attn(self, L, d, q_buf, kv_win_buf, sink_buf, ao_buf, x_u, qrn_u, um, nh_cur,
                          req_specs, shared_comp_kv, shared_idx_k, shared_idx_ks,
-                         cand_list, topk_list, need_sync=True, reuse_idxs=False, is_dec=False):
+                         cand_list, topk_list, need_sync=True, reuse_idxs=False, is_dec=False, idxs_cache=None):
         """Block-diagonal causal DSA / SWA attention for packed multi-request batches (100% bit-exact!).
         req_specs: list of (u_off, n_tok, pos0_req, c_off_req) for each request in this ubatch."""
         m = self.m; g = self.g; hp = m.hp
@@ -1574,26 +1656,48 @@ class PrefillRunner:
 
         split_at = um
         if not (reuse_idxs and not d["has_idx"]):
-            idxs_np = self.dsa_idxs[:um]
-            nidxs_np = self.dsa_n_idxs[:um]
-            use_comp = (ratio > 0 and shared_comp_kv is not None)
-            for uo, nt_r, pos0_r, _c_off_r in req_specs:
-                for j in range(nt_r):
-                    ti = uo + j
-                    nw = j + 1 if j + 1 <= win else win
-                    idxs_np[ti, :nw] = ar[ti + 1 - nw:ti + 1]
-                    if use_comp:
-                        tk = topk_list[ti]; ntk = len(tk)
-                        if ntk > 0:
-                            idxs_np[ti, nw:nw + ntk] = tk + split_at
-                        nidxs_np[ti] = nw + ntk
-                    else:
-                        nidxs_np[ti] = nw
+            if idxs_cache is not None and not d["has_idx"] and idxs_cache[0] is not None:
+                self.dsa_idxs[:um] = idxs_cache[0]
+                self.dsa_n_idxs[:um] = idxs_cache[1]
+            else:
+                idxs_np = self.dsa_idxs[:um]
+                nidxs_np = self.dsa_n_idxs[:um]
+                use_comp = (ratio > 0 and shared_comp_kv is not None)
+                for uo, nt_r, pos0_r, _c_off_r in req_specs:
+                    for j in range(nt_r):
+                        ti = uo + j
+                        nw = j + 1 if j + 1 <= win else win
+                        idxs_np[ti, :nw] = ar[ti + 1 - nw:ti + 1]
+                        if use_comp:
+                            tk = topk_list[ti]; ntk = len(tk)
+                            if ntk > 0:
+                                idxs_np[ti, nw:nw + ntk] = tk + split_at
+                            nidxs_np[ti] = nw + ntk
+                        else:
+                            nidxs_np[ti] = nw
+                if idxs_cache is not None:
+                    idxs_cache[0] = idxs_np.copy()
+                    idxs_cache[1] = nidxs_np.copy()
 
         comp_ptr = shared_comp_kv if (ratio > 0 and shared_comp_kv is not None) else self.dsa_ckv_fp4
-        g.launch("k_wmma_mqa_2kv_batch", (nh_cur // 16, um, 1), (128, 1, 1),
-                 [q_buf, kv_win_buf, comp_ptr, sink_buf, self.dsa_idxs, self.dsa_n_idxs, ao_buf,
-                  nh_cur, self.dsa_idx_stride, split_at, attn_scale])
+        if self._has_mqa_bf16 and (nh_cur % 32 == 0) and split_at <= self.kvn_bf.shape[0]:
+            g.launch("k_f32_to_bf16_rn", ((split_at * hd + 511) // 512, 1, 1), (256, 1, 1),
+                     [kv_win_buf, self.kvn_bf, split_at * hd])
+            if ratio > 0 and shared_comp_kv is not None:
+                n_cmp = min(self.comp_bf.shape[0], max((co_r + (pos0_r + nt_r) // ratio for _uo, nt_r, pos0_r, co_r in req_specs), default=0))
+                if n_cmp > 0:
+                    ck = self._comp_bf_key
+                    if ck is None or ck[0] != id(shared_comp_kv) or ck[1] < n_cmp:
+                        g.launch("k_deq_fp4_512_bf16", (n_cmp, 1, 1), (32, 1, 1), [shared_comp_kv, self.comp_bf])
+                        self._comp_bf_key = (id(shared_comp_kv), n_cmp)
+            g.barrier()
+            g.launch("k_wmma_mqa_bf16_32h", (nh_cur // 32, um, 1), (256, 1, 1),
+                     [q_buf, self.kvn_bf, self.comp_bf, sink_buf, self.dsa_idxs, self.dsa_n_idxs, ao_buf,
+                      nh_cur, self.dsa_idx_stride, split_at, attn_scale])
+        else:
+            g.launch("k_wmma_mqa_2kv_batch", (nh_cur // 16, um, 1), (128, 1, 1),
+                     [q_buf, kv_win_buf, comp_ptr, sink_buf, self.dsa_idxs, self.dsa_n_idxs, ao_buf,
+                      nh_cur, self.dsa_idx_stride, split_at, attn_scale])
         if need_sync:
             g.finish()
         else:
@@ -1621,6 +1725,7 @@ class PrefillRunner:
 
         t_all0 = time.perf_counter()
         T = {"engram": 0.0, "read": 0.0, "hc": 0.0, "attn": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0}
+        self._comp_bf_key = None
         m._pf_admit_left = max(0, int(os.environ.get("ATHENA_PREFILL_ADMIT", "512")))
         for sl, L_r in zip(slots, lens):
             sl.ensure_capacity(L_r)
@@ -1842,6 +1947,7 @@ class PrefillRunner:
                                     slots[r].comp_sc_st[L][0] = buf_s[oi, hd:]
                                     oi += 1
                     sp_comp_kv = self.dsa_ckv_fp4; sp_idx_k = self.dsa_ik_q; sp_idx_ks = self.dsa_ik_s
+                    self._comp_bf_key = None
                     _dsa_built_cmp = False
 
                 # WKV + per-request RoPE + tail win_kv slot sync (ZERO cross-rank halo!)
@@ -1888,7 +1994,10 @@ class PrefillRunner:
                     g.launch("k_f32_to_bf16", ((upad * nh * hd + 511) // 512, 1, 1), (256, 1, 1), [self.sp_ao, self.sp_ao_bf, upad * nh * hd]); g.barrier()
                     g.launch("k_wmma_fp8_v2_grp4", (ol // 128, (upad + 63) // 64, og), (256, 1, 1), [self.sp_ao_bf, woa_w, self.sp_woa, upad, og]); g.barrier()
                     g.launch("k_f32_to_bf16", ((upad * wob_k + 511) // 512, 1, 1), (256, 1, 1), [self.sp_woa, self.x_bf, upad * wob_k]); g.barrier()
-                    g.launch("k_wmma_fp8_v2", ((wob_n + 127) // 128, (upad + 63) // 64, 1), (256, 1, 1), [self.x_bf, wob_w, sub_u, upad, wob_n, wob_k])
+                    if (upad % 128 == 0) and (wob_n % 128 == 0):
+                        g.launch("k_wmma_fp8_gemm", (wob_n // 128, upad // 128, 1), (256, 1, 1), [self.x_bf, wob_w, sub_u, upad, wob_n, wob_k])
+                    else:
+                        g.launch("k_wmma_fp8_v2", ((wob_n + 127) // 128, (upad + 63) // 64, 1), (256, 1, 1), [self.x_bf, wob_w, sub_u, upad, wob_n, wob_k])
                     if n_sp_ub > 1:
                         g.finish()
                     else:
@@ -1907,11 +2016,18 @@ class PrefillRunner:
                 g.launch("k_wmma_bf16_gemm", ((hp["n_routed"] + 127) // 128, M_pad // 128, 1), (256, 1, 1), [self.sp_xn_bf_tx, d["gate_w"], self.gate_f32, M_pad, hp["n_routed"], dim])
                 fence_g = g.submit()
                 w1, n1, k1 = sw["sh_w1"]; w3, n3, k3 = sw["sh_w3"]; w2, n2, k2 = sw["sh_w2"]
-                g.launch("k_wmma_fp8_v2", ((n1 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w1, self.sp_sh1, M_pad, n1, k1])
-                g.launch("k_wmma_fp8_v2", ((n3 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w3, self.sp_sh3, M_pad, n3, k3]); g.barrier()
+                if (M_pad % 128 == 0) and (n1 % 128 == 0) and (n2 % 128 == 0):
+                    g.launch("k_wmma_fp8_gemm", (n1 // 128, M_pad // 128, 1), (256, 1, 1), [self.sp_xn_bf_tx, w1, self.sp_sh1, M_pad, n1, k1])
+                    g.launch("k_wmma_fp8_gemm", (n3 // 128, M_pad // 128, 1), (256, 1, 1), [self.sp_xn_bf_tx, w3, self.sp_sh3, M_pad, n3, k3]); g.barrier()
+                else:
+                    g.launch("k_wmma_fp8_v2", ((n1 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w1, self.sp_sh1, M_pad, n1, k1])
+                    g.launch("k_wmma_fp8_v2", ((n3 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.sp_xn_bf_tx, w3, self.sp_sh3, M_pad, n3, k3]); g.barrier()
                 g.launch("k_swiglu", ((M_pad * inter + 255) // 256, 1, 1), (256, 1, 1), [self.sp_sh1, self.sp_sh3, self.sp_sha, M_pad * inter, lim_bits, _fbits(1.0)]); g.barrier()
                 g.launch("k_f32_to_bf16", ((M_pad * inter + 511) // 512, 1, 1), (256, 1, 1), [self.sp_sha, self.e_ha_bf, M_pad * inter]); g.barrier()
-                g.launch("k_wmma_fp8_v2", ((n2 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
+                if (M_pad % 128 == 0) and (n2 % 128 == 0):
+                    g.launch("k_wmma_fp8_gemm", (n2 // 128, M_pad // 128, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
+                else:
+                    g.launch("k_wmma_fp8_v2", ((n2 + 127) // 128, (M_pad + 63) // 64, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_pad, n2, k2])
                 g._kick(); g.wait(fence_g)
                 T["ffn_sh"] += time.perf_counter() - t0
 
@@ -2036,6 +2152,7 @@ class PrefillRunner:
             M_dec_pad = ((M_dec + 127) // 128) * 128
             if M_dec_pad > M_dec: self.h0[M_dec:M_dec_pad] = 0.0
             T["attn"] += time.perf_counter() - t0
+            self._comp_bf_key = None
             start_L = enc_layers
         else:
             # Non-SP packed fallback (world==1 or M_full < 256): run TP=2 packed layers 0..19 -> CED -> 20..39
@@ -2075,6 +2192,7 @@ class PrefillRunner:
         n_dec_ub = len(dec_ubs)
         dec_cand = [[None] * ub[1] for ub in dec_ubs]
         dec_topk = [[np.empty(0, np.int32) for _ in range(ub[1])] for ub in dec_ubs]
+        dec_idxs_cache = [[None, None] for _ in dec_ubs] if n_dec_ub > 1 else None
         _dec_dsa_built = False
 
         # Alias pk_cap_h[0..2] inside self.sp_q (100% dead after L19 -> 0 bytes extra GPU RAM!)
@@ -2118,7 +2236,10 @@ class PrefillRunner:
                     slots[r].comp_kv[enc_layers][:L_r] = self.pk_l20_ckv[o0:o0 + L_r]
                     slots[r].idx_k[enc_layers][:L_r] = self.pk_l20_ik[o0:o0 + L_r]
                     slots[r].idx_ks[enc_layers][:L_r] = self.pk_l20_iks[o0:o0 + L_r]
+                self._comp_bf_key = None
                 _dec_dsa_built = False
+                if dec_idxs_cache is not None:
+                    for _ic in dec_idxs_cache: _ic[0] = None; _ic[1] = None
                 T["attn"] += time.perf_counter() - t0
 
             if d["has_engram"]:
@@ -2196,7 +2317,10 @@ class PrefillRunner:
                         slots[r].comp_kv_st[L][0] = self.dsa_ckv[offs[r] + lens[r] - 1]
                         slots[r].comp_sc_st[L][0] = self.dsa_csc[offs[r] + lens[r] - 1]
                 enc_comp_kv = self.dsa_ckv_fp4; enc_idx_k = self.dsa_ik_q; enc_idx_ks = self.dsa_ik_s
+                self._comp_bf_key = None
                 _dec_dsa_built = False
+                if dec_idxs_cache is not None:
+                    for _ic in dec_idxs_cache: _ic[0] = None; _ic[1] = None
 
             self._wmma_fp8(d["wkv"], self.xn_f32, self.kv_f32, M_dec_pad)
             g.launch("k_rmsnorm", (M_dec, 1, 1), (256, 1, 1), [self.kv_f32, d["kv_norm"], self.kvn_f32, hd, eps_bits]); g.barrier()
@@ -2233,14 +2357,12 @@ class PrefillRunner:
                     L, d, self.q_f32, self.kvn_f32[u0:], d["attn_sink"], self.ao_f32, x_u, self.qrn_f32, um, lnh,
                     cur_specs, s_ckv, s_ik, s_iks, dec_cand[ub_i], dec_topk[ub_i],
                     need_sync=(n_dec_ub > 1), reuse_idxs=(_dec_dsa_built and n_dec_ub == 1 and is_dec_L), is_dec=is_dec_L,
+                    idxs_cache=(dec_idxs_cache[ub_i] if (dec_idxs_cache is not None and is_dec_L) else None),
                 )
                 if is_dec_L: _dec_dsa_built = True
                 g.launch("k_rope_multi", (lnh, um, 1), (32, 1, 1), [self.ao_f32, ct, st, lnh, hd, hp["rope_dim"], self.pk_pos_dec[u0:], 1]); g.barrier()
                 g.launch("k_f32_to_bf16", ((upad * lnh * hd + 511) // 512, 1, 1), (256, 1, 1), [self.ao_f32, self.ao_bf, upad * lnh * hd]); g.barrier()
-                if m.world == 2:
-                    g.launch("k_wmma_fp8_v2_grp4", (ol // 128, (upad + 63) // 64, log_), (256, 1, 1), [self.ao_bf, woa_w, self.woa_f32, upad, log_])
-                else:
-                    g.launch("k_wmma_fp8_gemm_grp4", (ol // 128, upad // 128, log_), (256, 1, 1), [self.ao_bf, woa_w, self.woa_f32, upad, log_])
+                g.launch("k_wmma_fp8_v2_grp4", (ol // 128, (upad + 63) // 64, log_), (256, 1, 1), [self.ao_bf, woa_w, self.woa_f32, upad, log_])
                 g.barrier()
                 self._wmma_fp8(d["wo_b"], self.woa_f32, sub_u, upad)
                 if n_dec_ub > 1:
@@ -2260,11 +2382,25 @@ class PrefillRunner:
             g.launch("k_rmsnorm", (M_dec, 1, 1), (256, 1, 1), [self.x_f32, d["ffn_norm"], self.xn_f32, dim, eps_bits]); g.barrier()
             g.launch("k_f32_to_bf16", ((M_dec_pad * dim + 511) // 512, 1, 1), (256, 1, 1), [self.xn_f32, self.x_bf, M_dec_pad * dim]); g.barrier()
             g.launch("k_wmma_bf16_gemm", ((hp["n_routed"] + 127) // 128, M_dec_pad // 128, 1), (256, 1, 1), [self.x_bf, d["gate_w"], self.gate_f32, M_dec_pad, hp["n_routed"], dim])
-            self._wmma_fp8(d["sh_w1"], self.xn_f32, self.sh1_f32, M_dec_pad, convert_x=False)
-            self._wmma_fp8(d["sh_w3"], self.xn_f32, self.sh3_f32, M_dec_pad, convert_x=False)
-            g.launch("k_swiglu", ((M_dec_pad * m.local_inter + 255) // 256, 1, 1), (256, 1, 1), [self.sh1_f32, self.sh3_f32, self.sha_f32, M_dec_pad * m.local_inter, lim_bits, _fbits(1.0)]); g.barrier()
-            self._wmma_fp8(d["sh_w2"], self.sha_f32, self.sub_f32, M_dec_pad)
-            g.finish()
+            g.barrier()
+            fence_g = g.submit()
+            w1, n1, k1 = d["sh_w1"]; w3, n3, k3 = d["sh_w3"]; w2, n2, k2 = d["sh_w2"]
+            if (M_dec_pad % 128 == 0) and (n1 % 128 == 0):
+                g.launch("k_wmma_fp8_gemm", (n1 // 128, M_dec_pad // 128, 1), (256, 1, 1), [self.x_bf, w1, self.sh1_f32, M_dec_pad, n1, k1])
+                g.launch("k_wmma_fp8_gemm", (n3 // 128, M_dec_pad // 128, 1), (256, 1, 1), [self.x_bf, w3, self.sh3_f32, M_dec_pad, n3, k3])
+            else:
+                g.launch("k_wmma_fp8_v2", ((n1 + 127) // 128, (M_dec_pad + 63) // 64, 1), (256, 1, 1), [self.x_bf, w1, self.sh1_f32, M_dec_pad, n1, k1])
+                g.launch("k_wmma_fp8_v2", ((n3 + 127) // 128, (M_dec_pad + 63) // 64, 1), (256, 1, 1), [self.x_bf, w3, self.sh3_f32, M_dec_pad, n3, k3])
+            g.barrier()
+            n_sh_d = M_dec_pad * m.local_inter
+            g.launch("k_swiglu", ((n_sh_d + 255) // 256, 1, 1), (256, 1, 1), [self.sh1_f32, self.sh3_f32, self.sha_f32, n_sh_d, lim_bits, _fbits(1.0)]); g.barrier()
+            g.launch("k_f32_to_bf16", ((n_sh_d + 511) // 512, 1, 1), (256, 1, 1), [self.sha_f32, self.e_ha_bf, n_sh_d]); g.barrier()
+            if (M_dec_pad % 128 == 0) and (n2 % 128 == 0):
+                g.launch("k_wmma_fp8_gemm", (n2 // 128, M_dec_pad // 128, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_dec_pad, n2, k2])
+            else:
+                g.launch("k_wmma_fp8_v2", ((n2 + 127) // 128, (M_dec_pad + 63) // 64, 1), (256, 1, 1), [self.e_ha_bf, w2, self.sub_f32, M_dec_pad, n2, k2])
+            g.barrier()
+            g._kick(); g.wait(fence_g)
             T["ffn_sh"] += time.perf_counter() - t0
 
             # MoE (at final layer L==39, ONLY compute the K final tokens!)
@@ -2314,6 +2450,7 @@ class PrefillRunner:
             T["hc"] += time.perf_counter() - t0
 
         # ---- LM Head for ALL K final tokens (100% lossless i6 head!) ----
+        batch_runner._ensure_medium()
         lg_out = batch_runner.md_logits
         for r in range(K):
             idx_f = dec_offs[r] + n_dec[r] - 1

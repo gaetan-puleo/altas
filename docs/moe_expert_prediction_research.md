@@ -345,6 +345,17 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
   - `mixed` (8 domaines distincts en parallèle, `B=32/64`) : **48,2 / 44,8 tok/s** (`T=0.0`) et **40,0 / 42,6 tok/s** (`T=1.0`) — illustrant directement la croissance du working set MoE inter-domaines (5 100–6 050 misses NVMe à `B = 64` mixte vs ~1 050–1 400 sur domaine homogène).
   - Profil `MD_PROF(N=34, 0 miss)` : `gpu_ar2 = 146,4 ms` pour 1 624 experts (`30,5 GB / 208,5 GB/s = 98,3 %` LPDDR5X) → plafond matériel réel sur 32 conversations distinctes = ~120–142 tok/s sans DSpark (~180–220 tok/s avec DSpark chaud à 0 miss).
 
+#### 3.5.13 Prefill Passes 3–4 (100 % lossless) : `k_wmma_mqa_bf16_32h`, FP8 128×128, split MoE mesuré & fix kernarg-slab `athena_kfd.py`
+- **Microbenchmark isolé KFD sur gfx1151 (`leader` & `peer`)** :
+  - **Attention MQA 2-KV (`M=1024, nh=64`)** : nouveau kernel 32 têtes/WG pré-déquantifié BF16 `k_wmma_mqa_bf16_32h` + `k_f32_to_bf16_rn` + `k_deq_fp4_512_bf16` (`wmma_asm.py`, 176 kernels HSACO, 0 scratch) — **`max_abs_diff = 0.000e+00` (`bit_identical=True`)**, **`9,43 → 5,76 ms/L` (`1,64×`)** sur DSA et **`4,57 → 1,60 ms/L` (`2,85×`)** sur L0/L1 SWA (`win=128`).
+  - **GEMM FP8 dense (`M=1024`)** : `k_wmma_fp8_gemm` (128×128) atteint **28,4–28,7 TFLOP/s** (`wq_b 4,83 → 3,63 ms`, `wo_b 5,62 → 5,11 ms`) et `k_wmma_fp8_v2_grp4` reste **9–36 %** plus rapide que `v3_grp4` sur `wo_a` (`2,68 ms` à `M=1024, og=8`).
+  - **MoE MXFP4 (`64` experts, `cnt=5..128`)** : dispatch optimal mesuré `cnt=5..16 → v3_me`, `cnt=17..64 → v2_me`, `cnt>=65 → v2`.
+  - **Multi-slot Packed Decoder (`prefill.py`)** : `batch_runner._ensure_medium()` avant `md_logits`, cache `dec_idxs_cache` pour `n_dec_ub > 1` (supprime ~40 000 itérations Python sur `C8/C16/C32`), garde monotone `_comp_bf_key`, recouvrement `gate_w` via `fence_g` (buffer `e_ha_bf` dédié pour `sh_w2`), et **fix critique `athena_kfd.py` (`self._fence_put`)** empêchant `g.wait(fence_g)` de réinitialiser `self._koff = 0` ou `submit()` de sauter un `RELEASE_MEM` après un `g._kick()` asynchrone.
+- **Scores propres (zéro flag de profilage, `--cache-gb 100 --preload-gb 98`, `190/192` TF Top-1 à froid, 0 hang)** :
+  - **Prefill single-slot (`C1`)** : `C1×264` **`237–257 tok/s`** (`1 026–1 116 ms`), `C1×596` **`527 tok/s`** (`1 131 ms`), `C1×1177` **`782 tok/s`** (`1 505 ms`), **`C1×2007 = 934,8 tok/s` (`2 147 ms`, +77 % vs 527 tok/s baseline)** (`938,3 tok/s` avec 48 misses sous `DPM=high`).
+  - **Prefill multi-slot packé (`C4..C32`)** : **`C4×517 = 899,1–904,6 tok/s`** (`2 286–2 300 ms`, **+158 %** vs ~350), **`C8×268 = 783,1 tok/s`** (`2 738 ms`, **+213 %**), **`C16×102 = 539,1 tok/s`** (`3 027 ms`), **`C32×64 = 547,4–600,2 tok/s`** (`3 412–3 741 ms`, **+528–567 %** vs ~90).
+  - **Decode (`B=1..64`)** : `B=64` glouton **`101,1 tok/s`** (`90,5 tok/s` e2e), `B=32` **`68,3 tok/s`**, `B=12` **`44,2 tok/s`**, `B=8` **`30,4 / 32,0 tok/s`** (`T=0.0 / 1.0`), `B=4` **`20,1 / 24,2 tok/s`** (`T=0.0 / 1.0`), `B=1` warm `27,8–44,2 tok/s` (selon prompt & misses).
+
 ---
 
 ## 4. Papiers DeepSeek-V4 / V4.1 / CED / Engram / DSpark

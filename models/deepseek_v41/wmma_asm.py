@@ -2775,6 +2775,392 @@ def k_wmma_mqa_2kv_suite():
     _emit_wmma_mqa_2kv("k_wmma_mqa_2kv_multi", multi=True)
 
 
+def k_f32_to_bf16_rn():
+    """Convert n floats from src (f32) to dst (bf16 u16) with +0x8000 rounding (bit-exact with k_wmma_mqa_2kv_batch).
+    Grid=(ceil(n/512),1,1), Block=(256,1,1)."""
+    k = Kernel("k_f32_to_bf16_rn", [("src", "p"), ("dst", "p"), ("n", "u")], threads=256, wgid=1, doc="f32 -> bf16 (+0x8000)")
+    A = k.arg
+    base = k.s(); k.i("s_lshl_b32", base, k.wgx, 9)
+    lo, hi = k.s(), k.s()
+    k.i("s_lshl_b32", lo, k.wgx, 11); k.i("s_lshr_b32", hi, k.wgx, 21)
+    sb = k.s(2); k.i("s_add_u32", sb[0], A["src"][0], lo); k.i("s_addc_u32", sb[1], A["src"][1], hi)
+    k.i("s_lshl_b32", lo, k.wgx, 10); k.i("s_lshr_b32", hi, k.wgx, 22)
+    db = k.s(2); k.i("s_add_u32", db[0], A["dst"][0], lo); k.i("s_addc_u32", db[1], A["dst"][1], hi)
+
+    idx = k.v(); k.i("v_lshlrev_b32", idx, 1, k.tid); k.i("v_add_nc_u32", idx, base, idx)
+    idx1 = k.v(); k.i("v_add_nc_u32", idx1, 1, idx)
+    off8 = k.v(); off4 = k.v()
+    k.i("v_lshlrev_b32", off8, 3, k.tid); k.i("v_lshlrev_b32", off4, 2, k.tid)
+
+    l_pair = k.label("pair_sk")
+    k.i("v_cmp_lt_u32", "vcc_lo", idx1, A["n"]); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_pair)
+    v = k.v(2, align=2)
+    k.gload(64, v, off8, sb, 0); k.need(v)
+    lo_v, hi_v, pk = k.v(), k.v(), k.v()
+    k.i("v_add_nc_u32", lo_v, 0x8000, v[0]); k.i("v_lshrrev_b32", lo_v, 16, lo_v)
+    k.i("v_add_nc_u32", hi_v, 0x8000, v[1]); k.i("v_and_b32", hi_v, 0xFFFF0000, hi_v)
+    k.i("v_or_b32", pk, lo_v, hi_v)
+    k.gstore(32, off4, pk, db, 0)
+    k.place(l_pair); k.i("s_mov_b32", "exec_lo", -1)
+
+    l_tail = k.label("tail_sk")
+    k.i("v_cmp_lt_u32", "vcc_lo", idx, A["n"])
+    k.i("v_cmp_ge_u32", "s0", idx1, A["n"])
+    k.i("s_and_b32", "vcc_lo", "vcc_lo", "s0")
+    k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_tail)
+    vs = k.v()
+    k.gload(32, vs, off8, sb, 0); k.need(vs)
+    k.i("v_add_nc_u32", vs, 0x8000, vs); k.i("v_lshrrev_b32", vs, 16, vs)
+    k.gstore(16, off4, vs, db, 0)
+    k.place(l_tail); k.i("s_mov_b32", "exec_lo", -1)
+    k.end()
+
+
+def k_deq_fp4_512_bf16():
+    """Dequantize n_rows of FP4 compressed KV (288 B/row: 256B E2M1 + 32B E4M3/16) -> BF16 (1024 B/row).
+    Bit-exact with k_wmma_mqa_2kv_batch! Grid=(n_rows, 1, 1), Block=(32, 1, 1)."""
+    import struct as _st
+    fbits = lambda x: _st.unpack("<I", _st.pack("<f", float(x)))[0]
+    k = Kernel("k_deq_fp4_512_bf16", [("src", "p"), ("dst", "p")], threads=32, wgid=1, doc="FP4 comp_kv (288B) -> BF16 (1024B)")
+    A = k.arg
+    lds_lut = k.lds(64, 16)
+    e2m1_vals = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+    l_lut = k.label("lut_sk")
+    k.i("v_cmp_eq_u32", "vcc_lo", 0, k.tid); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_lut)
+    ioff = k.v(); tv = k.v(); k.i("v_mov_b32", ioff, 0)
+    for li, fv in enumerate(e2m1_vals):
+        k.i("v_mov_b32", tv, fbits(fv)); k.dstore(32, ioff, tv, lds_lut + li * 4)
+    k.place(l_lut); k.i("s_mov_b32", "exec_lo", -1)
+    k.free(ioff, tv)
+    k.o("\ts_waitcnt lgkmcnt(0)")
+
+    lo_s, hi_s = k.s(), k.s()
+    k.i("s_mul_i32", lo_s, k.wgx, 288); k.i("s_mul_hi_u32", hi_s, k.wgx, 288)
+    sb = k.s(2); k.i("s_add_u32", sb[0], A["src"][0], lo_s); k.i("s_addc_u32", sb[1], A["src"][1], hi_s)
+    k.i("s_lshl_b32", lo_s, k.wgx, 10); k.i("s_lshr_b32", hi_s, k.wgx, 22)
+    db = k.s(2); k.i("s_add_u32", db[0], A["dst"][0], lo_s); k.i("s_addc_u32", db[1], A["dst"][1], hi_s)
+
+    off8 = k.v(); off32 = k.v()
+    k.i("v_lshlrev_b32", off8, 3, k.tid)
+    k.i("v_lshlrev_b32", off32, 5, k.tid)
+    sc_b = k.v(); fb = k.v(2, align=2)
+    k.gload(8, sc_b, k.tid, sb, 256)
+    k.gload(64, fb, off8, sb, 0)
+    k.need(sc_b, fb)
+
+    sc_n, sc_s, sc_f = k.v(), k.v(), k.v()
+    k.i("v_add_nc_u32", sc_n, 0x3C0, sc_b); k.i("v_lshlrev_b32", sc_n, 20, sc_n)
+    k.i("v_cvt_f32_u32", sc_s, sc_b); k.i("v_mul_f32", sc_s, sc_s, fbits(2.0 ** -9))
+    k.i("v_cmp_ge_u32", "vcc_lo", sc_b, 8)
+    k.i("v_cndmask_b32", sc_f, sc_s, sc_n, "vcc_lo")
+
+    v0 = k.v(4, align=4); v1 = k.v(4, align=4); out8 = k.v(8, align=4)
+    nib = k.v(); lo = k.v(); hi = k.v()
+    for u2 in range(2):
+        w32 = fb[u2]
+        for ni in range(4):
+            if ni == 0: k.i("v_and_b32", nib, 15, w32)
+            else:       k.i("v_bfe_u32", nib, w32, ni * 4, 4)
+            k.i("v_lshlrev_b32", nib, 2, nib); k.dload(32, v0[ni], nib, lds_lut)
+        for ni in range(4):
+            k.i("v_bfe_u32", nib, w32, 16 + ni * 4, 4)
+            k.i("v_lshlrev_b32", nib, 2, nib); k.dload(32, v1[ni], nib, lds_lut)
+        k.need(v0, v1)
+        for ni in range(4):
+            k.i("v_mul_f32", v0[ni], v0[ni], sc_f)
+            k.i("v_mul_f32", v1[ni], v1[ni], sc_f)
+        for j in range(2):
+            k.i("v_lshrrev_b32", lo, 16, v0[2 * j]); k.i("v_and_b32", hi, 0xFFFF0000, v0[2 * j + 1])
+            k.i("v_or_b32", out8[u2 * 4 + j], hi, lo)
+            k.i("v_lshrrev_b32", lo, 16, v1[2 * j]); k.i("v_and_b32", hi, 0xFFFF0000, v1[2 * j + 1])
+            k.i("v_or_b32", out8[u2 * 4 + 2 + j], hi, lo)
+    k.gstore(128, off32, out8[0:4], db, 0)
+    k.gstore(128, off32, out8[4:8], db, 16)
+    k.end()
+
+
+def k_wmma_mqa_bf16_32h():
+    """32-Head-per-WG Pre-Dequantized BF16 2-KV Sparse MQA Attention (8 waves = 2 head-groups sharing 1 lds_k!).
+    100% BIT-EXACT with k_wmma_mqa_2kv_batch, ZERO FP4 LUT dequant, 2x less KV bandwidth, 2x fewer WGs!
+    Grid = (nh // 32, B, 1), Block = (256, 1, 1)."""
+    import struct as _st
+    fbits = lambda x: _st.unpack("<I", _st.pack("<f", float(x)))[0]
+    LOG2E = 1.4426950408889634
+    args = [
+        ("q", "p"), ("win_bf", "p"), ("comp_bf", "p"), ("sink", "p"),
+        ("idxs", "p"), ("n_idxs", "p"), ("out", "p"),
+        ("nh", "u"), ("idx_stride", "u"), ("split_at", "u"), ("scale_bits", "u"),
+    ]
+    k = Kernel("k_wmma_mqa_bf16_32h", args, threads=256, wgid=2,
+               doc="32-head/WG BF16 2-KV sparse MQA attention (bit-exact with k_wmma_mqa_2kv_batch)")
+    A = k.arg
+    STR = 1040  # 512 BF16 = 1024 B + 16 B bank pad
+    lds_k   = k.lds(16 * STR, 16)   # 16,640 B (SHARED across all 32 heads!)
+    lds_s   = k.lds(2 * 4096, 16)   #  8,192 B (4096 B per 16-head group)
+    lds_p   = k.lds(2 * 512, 16)    #  1,024 B (512 B per 16-head group)
+    lds_m   = k.lds(2 * 64, 16)     #    128 B
+    lds_l   = k.lds(2 * 64, 16)     #    128 B
+    lds_a   = k.lds(2 * 64, 16)     #    128 B
+    lds_val = k.lds(64, 16)         #     64 B (SHARED)
+
+    wid = k.s(); k.wave_id(wid)
+    hg = k.s(); wid4 = k.s()
+    k.i("s_lshr_b32", hg, wid, 2)       # 0 or 1 (head-group)
+    k.i("s_and_b32", wid4, wid, 3)      # 0..3 (128-dim slice within 512)
+    lane = k.v(); k.lane_ids(lane)
+    l15 = k.v(); half = k.v()
+    k.i("v_and_b32", l15, 15, lane)
+    k.i("v_lshrrev_b32", half, 4, lane)
+
+    n_idx = k.s(); b4 = k.s(); k.i("s_lshl_b32", b4, k.wgy, 2)
+    k.sload(32, n_idx, A["n_idxs"], b4)
+
+    # h0 = wgx * 32 + hg * 16; token head base = (wgy * nh + h0) * 2048
+    h0 = k.s(); tmp_s = k.s()
+    k.i("s_lshl_b32", h0, k.wgx, 5)
+    k.i("s_lshl_b32", tmp_s, hg, 4)
+    k.i("s_add_u32", h0, h0, tmp_s)
+    th = k.s(); k.i("s_mul_i32", th, k.wgy, A["nh"]); k.i("s_add_u32", th, th, h0)
+    lo_s, hi_s = k.s(), k.s()
+    k.i("s_lshl_b32", lo_s, th, 11); k.i("s_lshr_b32", hi_s, th, 21)
+    q_base, out_base = k.s(2), k.s(2)
+    k.i("s_add_u32", q_base[0], A["q"][0], lo_s); k.i("s_addc_u32", q_base[1], A["q"][1], hi_s)
+    k.i("s_add_u32", out_base[0], A["out"][0], lo_s); k.i("s_addc_u32", out_base[1], A["out"][1], hi_s)
+
+    is4 = k.s(); k.i("s_lshl_b32", is4, A["idx_stride"], 2)
+    k.i("s_mul_i32", lo_s, k.wgy, is4); k.i("s_mul_hi_u32", hi_s, k.wgy, is4)
+    idx_base = k.s(2)
+    k.i("s_add_u32", idx_base[0], A["idxs"][0], lo_s); k.i("s_addc_u32", idx_base[1], A["idxs"][1], hi_s)
+
+    # Init lds_m[0..31] = -1e30, lds_l[0..31] = 0.0 (threads 0..31)
+    l_ini = k.label("ini_sk")
+    k.i("v_cmp_lt_u32", "vcc_lo", k.tid, 32); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_ini)
+    ioff = k.v(); tv = k.v(); k.i("v_lshlrev_b32", ioff, 2, k.tid)
+    k.i("v_mov_b32", tv, fbits(-1e30)); k.dstore(32, ioff, tv, lds_m)
+    k.i("v_mov_b32", tv, 0.0); k.dstore(32, ioff, tv, lds_l)
+    k.place(l_ini); k.i("s_mov_b32", "exec_lo", -1)
+    k.free(ioff, tv)
+
+    # 1. Load Q[h0 + l15, wid4*128 .. +127] into wave registers Qf[0..7][0..7] (+0x8000 BF16 exact!)
+    Qf = [k.v(8, align=4) for _ in range(8)]
+    O = [k.v(8, align=4) for _ in range(8)]
+    for dk in range(8):
+        for j in range(8): k.i("v_mov_b32", O[dk][j], 0.0)
+
+    w_qbyte = k.s(); k.i("s_lshl_b32", w_qbyte, wid4, 9)
+    q_off = k.v(); k.i("v_lshlrev_b32", q_off, 11, l15); k.i("v_add_nc_u32", q_off, w_qbyte, q_off)
+    v0 = k.v(4, align=4); v1 = k.v(4, align=4); lo = k.v(); hi = k.v()
+    for dk in range(8):
+        for ch in range(2):
+            k.gload(128, v0, q_off, q_base, dk * 64 + ch * 32)
+            k.gload(128, v1, q_off, q_base, dk * 64 + ch * 32 + 16)
+            k.need(v0, v1)
+            for j in range(2):
+                k.i("v_add_nc_u32", lo, 0x8000, v0[2 * j]); k.i("v_lshrrev_b32", lo, 16, lo)
+                k.i("v_add_nc_u32", hi, 0x8000, v0[2 * j + 1]); k.i("v_and_b32", hi, 0xFFFF0000, hi)
+                k.i("v_or_b32", Qf[dk][ch * 4 + j], lo, hi)
+                k.i("v_add_nc_u32", lo, 0x8000, v1[2 * j]); k.i("v_lshrrev_b32", lo, 16, lo)
+                k.i("v_add_nc_u32", hi, 0x8000, v1[2 * j + 1]); k.i("v_and_b32", hi, 0xFFFF0000, hi)
+                k.i("v_or_b32", Qf[dk][ch * 4 + 2 + j], lo, hi)
+    k.free(q_off)
+
+    # Cooperative BF16 key-load addresses: 256 threads = 16 keys (kid=tid>>4) x 16 threads/key (sub=tid&15, 64B/thread!)
+    kid = k.v(); sub = k.v(); sub64 = k.v()
+    k.i("v_lshrrev_b32", kid, 4, k.tid)     # 0..15
+    k.i("v_and_b32", sub, 15, k.tid)        # 0..15
+    k.i("v_lshlrev_b32", sub64, 6, sub)     # sub * 64 B
+    k_lds_w = k.v(); k.i("v_mul_lo_u32", k_lds_w, kid, STR); k.i("v_add_nc_u32", k_lds_w, k_lds_w, sub64)
+
+    # Per-head-group LDS offsets
+    hg_m = k.s(); k.i("s_lshl_b32", hg_m, hg, 6)    # hg * 64
+    hg_p = k.s(); k.i("s_lshl_b32", hg_p, hg, 9)    # hg * 512
+    hg_s = k.s(); k.i("s_lshl_b32", hg_s, hg, 12)   # hg * 4096
+
+    w_boff = k.s(); k.i("s_lshl_b32", w_boff, wid4, 8)      # wid4 * 256 B
+    k_r = k.v(); k.i("v_mul_lo_u32", k_r, l15, STR); k.i("v_add_nc_u32", k_r, k_r, w_boff)
+    p_r = k.v(); k.i("v_lshlrev_b32", p_r, 5, l15); k.i("v_add_nc_u32", p_r, hg_p, p_r)
+    v_col = k.v(); k.i("v_lshlrev_b32", v_col, 1, l15); k.i("v_add_nc_u32", v_col, v_col, w_boff)
+    s_wbase = k.s(); k.i("s_lshl_b32", s_wbase, wid4, 10); k.i("s_add_u32", s_wbase, s_wbase, hg_s)
+
+    S_acc = k.v(8, align=4)
+    fa = k.v(8, align=4); fb = k.v(8, align=4)
+    kv_ptr = k.v(2, align=2); slot_v = k.v(); t_idx = k.v(); eff_s = k.v()
+    s_off = k.v(); a_v = k.v()
+
+    k.need(n_idx)
+    k.barrier()
+
+    kt = k.s(); k.i("s_mov_b32", kt, 0)
+    lp_k, lp_ke = k.label("kvlp"), k.label("kvlpe")
+    k.place(lp_k)
+    k.i("s_cmp_ge_u32", kt, n_idx); k.br("scc1", lp_ke)
+
+    # ---- STEP A: Cooperatively load 16 pre-dequantized BF16 keys (4 x gload(128) per thread, ZERO dequant!) ----
+    k.i("v_add_nc_u32", t_idx, kt, kid)
+    k.i("v_mov_b32", slot_v, -1)
+    l_iv = k.label("iv_sk")
+    k.i("v_cmp_lt_u32", "vcc_lo", t_idx, n_idx); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_iv)
+    k.i("v_lshlrev_b32", s_off, 2, t_idx)
+    k.gload(32, slot_v, s_off, idx_base, 0); k.need(slot_v)
+    k.place(l_iv); k.i("s_mov_b32", "exec_lo", -1)
+
+    l_sv = k.label("sv_sk")
+    k.i("v_cmp_eq_u32", "vcc_lo", 0, sub); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_sv)
+    k.i("v_lshlrev_b32", s_off, 2, kid)
+    k.dstore(32, s_off, slot_v, lds_val)
+    k.place(l_sv); k.i("s_mov_b32", "exec_lo", -1)
+
+    # Valid slots (slot_v >= 0): select win_bf vs comp_bf branchlessly, 4 x gload(128) -> 4 x dstore(128)!
+    l_val = k.label("val_sk")
+    k.i("v_cmp_ge_i32", "vcc_lo", slot_v, 0); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_val)
+    k.i("v_sub_nc_u32", eff_s, slot_v, A["split_at"])
+    k.i("v_cmp_ge_u32", "vcc_lo", slot_v, A["split_at"])
+    k.i("v_cndmask_b32", eff_s, slot_v, eff_s, "vcc_lo")
+    k.i("v_mov_b32", lo, A["comp_bf"][0]); k.i("v_mov_b32", hi, A["comp_bf"][1])
+    k.i("v_cndmask_b32", kv_ptr[0], A["win_bf"][0], lo, "vcc_lo")
+    k.i("v_cndmask_b32", kv_ptr[1], A["win_bf"][1], hi, "vcc_lo")
+    k.i("v_lshlrev_b32", lo, 10, eff_s); k.i("v_lshrrev_b32", hi, 22, eff_s)
+    k.i("v_add_co_u32", lo, "vcc_lo", lo, sub64); k.i("v_add_co_ci_u32", hi, "vcc_lo", hi, 0, "vcc_lo")
+    k.i("v_add_co_u32", kv_ptr[0], "vcc_lo", kv_ptr[0], lo)
+    k.i("v_add_co_ci_u32", kv_ptr[1], "vcc_lo", kv_ptr[1], hi, "vcc_lo")
+    k.gload(128, fa[0:4], kv_ptr, "off", 0)
+    k.gload(128, fa[4:8], kv_ptr, "off", 16)
+    k.gload(128, fb[0:4], kv_ptr, "off", 32)
+    k.gload(128, fb[4:8], kv_ptr, "off", 48)
+    k.need(fa, fb)
+    k.dstore(128, k_lds_w, fa[0:4], lds_k + 0)
+    k.dstore(128, k_lds_w, fa[4:8], lds_k + 16)
+    k.dstore(128, k_lds_w, fb[0:4], lds_k + 32)
+    k.dstore(128, k_lds_w, fb[4:8], lds_k + 48)
+    k.place(l_val); k.i("s_mov_b32", "exec_lo", -1)
+
+    l_oob = k.label("oob_sk")
+    k.i("v_cmp_lt_i32", "vcc_lo", slot_v, 0); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_oob)
+    for j in range(4): k.i("v_mov_b32", fa[j], 0)
+    k.dstore(128, k_lds_w, fa[0:4], lds_k + 0)
+    k.dstore(128, k_lds_w, fa[0:4], lds_k + 16)
+    k.dstore(128, k_lds_w, fa[0:4], lds_k + 32)
+    k.dstore(128, k_lds_w, fa[0:4], lds_k + 48)
+    k.place(l_oob); k.i("s_mov_b32", "exec_lo", -1)
+    k.barrier()
+
+    # ---- STEP B: Q[32 heads, 128 dims] @ K[16 keys, 128 dims]^T across all 8 waves! ----
+    for j in range(8): k.i("v_mov_b32", S_acc[j], 0.0)
+    for dk in range(8):
+        k.dload(128, fb[0:4], k_r, lds_k + dk * 32)
+        k.dload(128, fb[4:8], k_r, lds_k + dk * 32 + 16)
+        k.need(fb)
+        k.i("v_wmma_f32_16x16x16_bf16", S_acc, Qf[dk], fb, S_acc)
+    for j in range(8):
+        k.i("v_add_nc_u32", s_off, 2 * j, half)
+        k.i("v_lshlrev_b32", s_off, 4, s_off); k.i("v_add_nc_u32", s_off, s_off, l15)
+        k.i("v_lshlrev_b32", s_off, 2, s_off); k.i("v_add_nc_u32", s_off, s_off, s_wbase)
+        k.dstore(32, s_off, S_acc[j], lds_s)
+    k.barrier()
+
+    # ---- STEP C: Online Softmax for ALL 32 heads in parallel (wave 0: threads 0..31!) ----
+    l_sm = k.label("sm_sk")
+    k.i("v_cmp_lt_u32", "vcc_lo", k.tid, 32); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", l_sm)
+    qi_all = k.tid
+    hg_t = k.v(); qi = k.v()
+    k.i("v_lshrrev_b32", hg_t, 4, qi_all)   # 0 or 1
+    k.i("v_and_b32", qi, 15, qi_all)        # 0..15
+    m_old, l_old, m_new, l_blk = k.v(), k.v(), k.v(), k.v()
+    k.i("v_lshlrev_b32", s_off, 2, qi_all)
+    k.dload(32, m_old, s_off, lds_m); k.dload(32, l_old, s_off, lds_l); k.need(m_old, l_old)
+    k.i("v_mov_b32", m_new, m_old)
+
+    s_row_off = k.v(); k.i("v_lshlrev_b32", s_row_off, 6, qi)
+    k.i("v_lshlrev_b32", lo, 12, hg_t); k.i("v_add_nc_u32", s_row_off, s_row_off, lo)
+    sv = [fa[j] for j in range(8)] + [fb[j] for j in range(8)]
+    k_pos = k.v(); z0_s = k.v(); k.i("v_mov_b32", z0_s, 0)
+    for j in range(16):
+        k.dload(32, v0[0], s_row_off, lds_s + j * 4)
+        k.dload(32, v0[1], s_row_off, lds_s + 1024 + j * 4)
+        k.dload(32, v0[2], s_row_off, lds_s + 2048 + j * 4)
+        k.dload(32, v0[3], s_row_off, lds_s + 3072 + j * 4)
+        k.dload(32, k_pos, z0_s, lds_val + j * 4)
+        k.need(v0, k_pos)
+        k.i("v_add_f32", sv[j], v0[0], v0[1]); k.i("v_add_f32", lo, v0[2], v0[3]); k.i("v_add_f32", sv[j], sv[j], lo)
+        k.i("v_mul_f32", sv[j], sv[j], A["scale_bits"])
+        k.i("v_cmp_ge_i32", "vcc_lo", k_pos, 0)
+        k.i("v_cndmask_b32", sv[j], fbits(-1e30), sv[j], "vcc_lo")
+        k.i("v_max_f32", m_new, m_new, sv[j])
+    k.free(z0_s)
+
+    k.i("v_sub_f32", lo, m_old, m_new); k.i("v_mul_f32", lo, fbits(LOG2E), lo); k.i("v_exp_f32", a_v, lo)
+    k.i("v_cmp_gt_f32", "vcc_lo", m_old, fbits(-1e29))
+    k.i("v_cndmask_b32", a_v, 0, a_v, "vcc_lo")
+    k.dstore(32, s_off, a_v, lds_a)
+    k.i("v_mov_b32", l_blk, 0.0)
+    p_row_off = k.v(); k.i("v_lshlrev_b32", p_row_off, 5, qi_all)  # qi_all * 32 B (0..1023!)
+    for j in range(0, 16, 2):
+        k.i("v_sub_f32", lo, sv[j], m_new); k.i("v_mul_f32", lo, fbits(LOG2E), lo); k.i("v_exp_f32", lo, lo)
+        k.i("v_cmp_gt_f32", "vcc_lo", sv[j], fbits(-1e29))
+        k.i("v_cndmask_b32", lo, 0, lo, "vcc_lo")
+        k.i("v_sub_f32", hi, sv[j + 1], m_new); k.i("v_mul_f32", hi, fbits(LOG2E), hi); k.i("v_exp_f32", hi, hi)
+        k.i("v_cmp_gt_f32", "vcc_lo", sv[j + 1], fbits(-1e29))
+        k.i("v_cndmask_b32", hi, 0, hi, "vcc_lo")
+        k.i("v_add_f32", l_blk, l_blk, lo); k.i("v_add_f32", l_blk, l_blk, hi)
+        k.i("v_add_nc_u32", lo, 0x8000, lo); k.i("v_lshrrev_b32", lo, 16, lo)
+        k.i("v_add_nc_u32", hi, 0x8000, hi); k.i("v_and_b32", hi, 0xFFFF0000, hi)
+        k.i("v_or_b32", lo, lo, hi)
+        k.dstore(32, p_row_off, lo, lds_p + j * 2)
+    k.i("v_fma_f32", l_old, l_old, a_v, l_blk)
+    k.dstore(32, s_off, m_new, lds_m); k.dstore(32, s_off, l_old, lds_l)
+    k.free(hg_t, qi, m_old, l_old, m_new, l_blk, s_row_off, k_pos, p_row_off)
+    k.place(l_sm); k.i("s_mov_b32", "exec_lo", -1)
+    k.barrier()
+
+    # ---- STEP D: Rescale O *= alpha & O[dk] += P[16, 16] @ V[16, wid4*128 + dk*16..+15] across all 8 waves! ----
+    for j in range(8):
+        k.i("v_add_nc_u32", s_off, 2 * j, half); k.i("v_lshlrev_b32", s_off, 2, s_off)
+        k.i("v_add_nc_u32", s_off, hg_m, s_off)
+        k.dload(32, a_v, s_off, lds_a); k.need(a_v)
+        for d_i in range(8): k.i("v_mul_f32", O[d_i][j], O[d_i][j], a_v)
+
+    k.dload(128, fa[0:4], p_r, lds_p)
+    k.dload(128, fa[4:8], p_r, lds_p + 16)
+    k.need(fa)
+    for dk in range(8):
+        for rr0 in (0, 4):
+            for r_i in range(4):
+                rr = rr0 + r_i
+                k.i("ds_load_u16", v0[r_i], v_col, mod=f"offset:{lds_k + (2 * rr) * STR + dk * 32}")
+                k.i("ds_load_u16", v1[r_i], v_col, mod=f"offset:{lds_k + (2 * rr + 1) * STR + dk * 32}")
+            k.o("\ts_waitcnt lgkmcnt(0)")
+            for r_i in range(4):
+                k.i("v_lshl_or_b32", fb[rr0 + r_i], v1[r_i], 16, v0[r_i])
+        k.i("v_wmma_f32_16x16x16_bf16", O[dk], fa, fb, O[dk])
+    k.barrier()
+
+    k.i("s_add_u32", kt, kt, 16); k.br("", lp_k)
+    k.place(lp_ke)
+
+    # ---- EPILOGUE: Fold per-head attn_sink[h0 + hi] & store out[wgy, h0 + hi, wid4*128 + dk*16 + l15]! ----
+    w_d0 = k.s(); k.i("s_lshl_b32", w_d0, wid4, 7)
+    m_f, l_f, inv_l, sk_v, o_off, s_off_m = k.v(), k.v(), k.v(), k.v(), k.v(), k.v()
+    h0_4 = k.s(); k.i("s_lshl_b32", h0_4, h0, 2)
+    sk_base = k.s(2); k.add64(sk_base, A["sink"], h0_4)
+    for j in range(8):
+        k.i("v_add_nc_u32", s_off, 2 * j, half)
+        k.i("v_lshlrev_b32", o_off, 11, s_off)
+        k.i("v_lshlrev_b32", s_off, 2, s_off)
+        k.i("v_add_nc_u32", s_off_m, hg_m, s_off)
+        k.dload(32, m_f, s_off_m, lds_m); k.dload(32, l_f, s_off_m, lds_l)
+        k.gload(32, sk_v, s_off, sk_base, 0)
+        k.need(m_f, l_f, sk_v)
+        k.i("v_max_f32", lo, m_f, sk_v)
+        k.i("v_sub_f32", hi, m_f, lo); k.i("v_mul_f32", hi, fbits(LOG2E), hi); k.i("v_exp_f32", hi, hi)
+        k.i("v_sub_f32", a_v, sk_v, lo); k.i("v_mul_f32", a_v, fbits(LOG2E), a_v); k.i("v_exp_f32", a_v, a_v)
+        k.i("v_fma_f32", a_v, l_f, hi, a_v); k.i("v_rcp_f32", a_v, a_v); k.i("v_mul_f32", inv_l, hi, a_v)
+        k.i("v_add_nc_u32", lo, w_d0, l15); k.i("v_lshlrev_b32", lo, 2, lo); k.i("v_add_nc_u32", o_off, o_off, lo)
+        for dk in range(8):
+            k.i("v_mul_f32", O[dk][j], O[dk][j], inv_l)
+            k.gstore(32, o_off, O[dk][j], out_base, dk * 64)
+    k.end()
+
+
 def build_all():
     k_wmma_bf16_gemm()
     k_wmma_bf16_m64n16()
@@ -2783,6 +3169,9 @@ def build_all():
     k_wmma_fp8_gemm()
     k_engram_gate_batch()
     k_wmma_mqa_2kv_suite()
+    k_f32_to_bf16_rn()
+    k_deq_fp4_512_bf16()
+    k_wmma_mqa_bf16_32h()
     k_reduce_tok_w_f32()
     k_engram_deq_bf16()
     k_wmma_fp8_gemm_64()

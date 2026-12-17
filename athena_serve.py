@@ -442,6 +442,7 @@ class ContinuousScheduler:
                 for (req, sid, ml), ftok in zip(mb, first_toks):
                     _finish_admit(req, ftok, ml, pf_ms, turn_snap=None)
             except Exception as e:
+                import traceback; traceback.print_exc()
                 for req, sid, _ml in mb:
                     cleanup = getattr(self.adapter, "cleanup_request", None)
                     if cleanup is not None:
@@ -526,6 +527,7 @@ class ContinuousScheduler:
                 pf_ms = (time.perf_counter() - t0) * 1e3
                 _finish_admit(req, first_tok, matched_len, pf_ms, turn_snap=turn_snap)
             except Exception as e:
+                import traceback; traceback.print_exc()
                 cleanup = getattr(self.adapter, "cleanup_request", None)
                 if cleanup is not None:
                     cleanup(req.req_id)

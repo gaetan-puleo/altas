@@ -536,6 +536,7 @@ class Gpu:
         self._put = 0
         self._committed = 0
         self._fence = 0
+        self._fence_put = 0
         self._koff = 0
         self._open = False
         self._state = None
@@ -722,7 +723,7 @@ class Gpu:
         self._emit([pkt3(PKT3_COPY_DATA, 4), ctrl, 0, 0, slot_addr & 0xffffffff, slot_addr >> 32])
 
     def submit(self):
-        if self._put == self._committed:
+        if self._put == self._fence_put:
             return self._fence
         self._fence += 1
         f = self._fence
@@ -734,6 +735,7 @@ class Gpu:
             self._put += 8
         else:
             self._emit([pkt3(PKT3_RELEASE_MEM, 6), ev, 2 << 29, a & 0xffffffff, a >> 32, f & 0xffffffff, f >> 32, 0])
+        self._fence_put = self._put
         self._kick()
         self._open = False
         self._state = None
@@ -748,7 +750,7 @@ class Gpu:
                 sp += 1
                 if (sp & 16383) == 0 and time.monotonic() - t0 > 5.0:
                     raise RuntimeError(f"GPU hang: fence {fm.value} waiting {fence}")
-        if fence >= self._fence and self._put == self._committed:
+        if fence >= self._fence and self._put == self._fence_put:
             self._koff = 0
 
     def _graph_slab(self):
