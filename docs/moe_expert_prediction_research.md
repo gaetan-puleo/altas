@@ -287,7 +287,8 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
 - **Attention PM4 fusionnée (`gr_attn_full` dans `verify.py` via `k_rope_multi`)** : `attn` CPU **`2,5 ms → 0,60 ms`** (`−1,9 ms/step`, 100 % bit-exact : `191/192` Top-1, `64/64` préfixe identique). `BOTH_WARM wall` : `K=2` **`68,6 → 58,2 ms`**, `K=3` **`78,7 → 65,9 ms`**, `K=4` **`81,7 → 77,0 ms`**.
 - **Test A/B `ATHENA_STRIPE_MIN`** (`8192` 2-rail vs `65536` 1-rail) : 2 rails légèrement meilleurs (`29,53` vs `28,98 tok/s` greedy) → défaut `8192` conservé.
 - **DSpark `k_cap`** réduit de `256 → max(64, top_k)` (4× moins d'octets USB4 par position de draft).
-- **`--cache-gb 108 --preload-gb 106` + `ATHENA_MIN_FREE_GB=3.5` + `ATHENA_DSPARK_PCUM=0.08`** : `6 112` experts/rang (**79,6 %** des 15 360 experts résidents en RAM, `MemAvailable` `3,8 / 3,5 Go`, 0 swap). Sur 6 tours × 256 tok (`T=1.0`, médecine) : **chaque tour > 20 tok/s dès le tour 1** (`20,09` au T1, moy. `20,61 tok/s`, **`0` reread**, `13,31 GB` au T1 vs `16,3–18,3 GB` avant).
+- **`--cache-gb 108 --preload-gb 106` + `ATHENA_MIN_FREE_GB=3.5` testé puis revenu à `--cache-gb 106 --preload-gb 104` + `ATHENA_MIN_FREE_GB=5.5`** : `108/3.5` ne laissait que ~900 Mo de RAM `free` sous les lectures buffered Engram (déclenchant des stalls `kswapd` de 20–60 ms sur `t_draft`) ; à `106/104` + `MIN_FREE=5.5` (`6 016` experts/rang, `MemAvailable` `5,7 / 6,0 Go`), `t_draft` reste stable à `~7,9 ms`, `t_ver[2] = 72,7 ms`, `rereads = 0`.
+- **`ATHENA_DSPARK_PCUM=0.08`** conservé (laisse `SpecPilot` évaluer `K=3..6` plus librement tout en restant 100 % lossless).
 
 #### 3.5.8 Optimisation DSpark (`dspark.py`, `batch.py`, `verify.py`, `model.py` — 100 % lossless)
 - Attention PM4 fusionnée en 1 graphe `gr_attn` sur les 3 couches DSpark (`k_rope_multi` + `k_copy_slot_batch` remplaçant 30 launches Python), `_noise_h0` précalculé et `self.idxs` mis en cache (`init` : `0,54 → 0,09 ms`).
