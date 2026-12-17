@@ -157,6 +157,7 @@ class DS41KVSlot:
                     self.comp_kv_st[L][:] = d["comp_kv_st"]
                     self.comp_sc_st[L][:] = d["comp_sc_st"]
         if self.ds_win_kv and m.dspark is not None and m.dspark.loaded:
+            m.gpu.finish()
             for s, b in enumerate(m.dspark.blocks):
                 self.ds_win_kv[s][:] = b["win_kv"]
 
@@ -2355,11 +2356,17 @@ class DS41ServeAdapter:
             if tk in self.stop_token_ids:
                 cut_n = ei + 1; break
         em_kv = em[:cut_n]
+        _ds_prof = os.environ.get("ATHENA_DS_PROF") == "1"
+        if _ds_prof: _tf0 = time.perf_counter()
         if m.world > 1: m.link.send_cmd(CMD_DSPARK_FEED_K, "<ii", len(em_kv), pos0)
-        m.dspark.feed_main_k(vf.cap_h[0], vf.cap_h[1], vf.cap_h[2], len(em_kv), pos0)
+        m.dspark.feed_main_k(vf.cap_h[0], vf.cap_h[1], vf.cap_h[2], len(em_kv), pos0, sync=False)
+        if _ds_prof: _tf1 = time.perf_counter()
         new_pos = pos0 + len(em_kv)
         vf.commit(new_pos)
         if m.world > 1: m.link.send_cmd(CMD_REWIND, "<i", new_pos)
+        if _ds_prof:
+            _tf2 = time.perf_counter()
+            print(f"DS_FEED(k={len(em_kv)}): feed={(_tf1-_tf0)*1e3:.2f} commit_rew={(_tf2-_tf1)*1e3:.2f}", file=sys.stderr, flush=True)
         m._kv_tokens.extend(em_kv)
         st = getattr(m, "_spec_kstats", None)
         if st is None:

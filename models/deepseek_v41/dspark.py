@@ -7,7 +7,7 @@ Optimizations (combining Athena saturated ASM + ds41x tricks):
   - Cumulative confidence gating (pcum = prod p_i): keeps deep chains when confident, cuts dead rows early!
   - Batched k_sparse_attn_2kv_batch + k_mxfp4_w1w3_me / k_swiglu_me / k_mxfp4_w2_me / k_reduce_tok_bf16 + k_hc_batch_post_bf16!
 """
-import math, struct, sys, time
+import math, os, struct, sys, time
 import numpy as np
 from athena_kfd import MEM_CACHED
 
@@ -210,8 +210,14 @@ class DSparkDrafter:
         self.s_tmp = g.alloc((6, dim), np.float32, MEM_CACHED)
         self.s_mk_e = g.alloc(256, np.float32, MEM_CACHED)
         self.s_mk_l = g.alloc(m.local_vocab, np.float32, MEM_CACHED)
+        self.pos_buf = g.alloc(B, np.uint32, MEM_CACHED)
+        self._pos_buf_mv = memoryview(self.pos_buf).cast("B")
+        self._noise_emb_f32 = (m.embed_u16[self.noise_id].astype(np.uint32) << 16).view(np.float32)
+        self._noise_h0 = np.broadcast_to(self._noise_emb_f32, (B - 1, hc, dim)).copy()
+        self._last_n_win = -1
 
         eps_b = _fbits(hp["norm_eps"]); hc_b = _fbits(hp["hc_eps"]); lim_b = _fbits(hp["swiglu_limit"])
+        attn_sc = _fbits(hd ** -0.5); win = hp["window"]; ct, st = m.rope_win
         n_b = B * dim
         def fp8_5(wb, xb, yb, grouped=False):
             w, rows, k = wb
@@ -222,6 +228,7 @@ class DSparkDrafter:
 
         self._grs = []
         for b in self.blocks:
+            # Fused Single-Graph Attention (HC_attn + QKV + RoPE + 1-dispatch KV copy + 2-KV attn + inv RoPE + Wo + bf16)!
             g.graph_begin()
             g.launch(f"k_f32_gemv_sk8_t{B}", (24, 8, 1), (128, 1, 1), [b["hc_attn_fn"], self.h0, self.hc_part, 24, hc * dim])
             g.launch("k_vec_ss_batch", (B, 1, 1), (256, 1, 1), [self.h0, self.rsq, hc * dim, eps_b])
@@ -236,15 +243,23 @@ class DSparkDrafter:
             g.launch("k_rmsnorm", (B, 1, 1), (256, 1, 1), [self.kv1, b["kv_norm"], self.kv1n, hd, eps_b])
             g.barrier()
             fp8_5(b["wq_b"], self.qrn, self.q)
-            gr1 = g.graph_end()
-
-            g.graph_begin()
+            g.barrier()
+            g.launch("k_rope_multi", (1, B, 1), (32, 1, 1), [self.kv1n, ct, st, 1, hd, hp["rope_dim"], self.pos_buf, 0])
+            g.launch("k_rope_multi", (lnh, B, 1), (32, 1, 1), [self.q, ct, st, lnh, hd, hp["rope_dim"], self.pos_buf, 0])
+            g.barrier()
+            g.launch("k_copy_slot_batch", (2, B, 1), (256, 1, 1), [self.kv1n, b["win_kv"], win, 0x7fffffff, hd])
+            g.barrier()
+            g.launch("k_sparse_attn_2kv_batch", (lnh, B, 1), (256, 1, 1),
+                     [self.q, b["win_kv"], b["win_kv"], b["attn_sink"], self.idxs, self.n_idxs, self.ao, lnh, self.idx_stride, win + B, attn_sc])
+            g.barrier()
+            g.launch("k_rope_multi", (lnh, B, 1), (32, 1, 1), [self.ao, ct, st, lnh, hd, hp["rope_dim"], self.pos_buf, 1])
+            g.barrier()
             fp8_5(b["wo_a"], self.ao, self.woa, grouped=True); g.barrier()
             fp8_5(b["wo_b"], self.woa, self.sub, grouped=False)
             if W > 1:
                 g.barrier()
                 g.launch("k_f32_to_bf16", ((n_b + 511) // 512, 1, 1), (256, 1, 1), [self.sub, self.tx_bf, n_b])
-            gr2 = g.graph_end()
+            gr_attn = g.graph_end()
 
             g.graph_begin()
             if W > 1:
@@ -279,7 +294,7 @@ class DSparkDrafter:
             else:
                 g.launch("k_hc_batch_post", ((dim + 255) // 256, B, 1), (256, 1, 1), [self.sub, self.h1, self.post, self.comb, self.h0, dim])
             gr4 = g.graph_end()
-            self._grs.append((gr1, gr2, gr3_gate, gr3_sh, gr4))
+            self._grs.append((gr_attn, gr3_gate, gr3_sh, gr4))
 
         # Split head into: (1) gr_pre (collapse + norm -> 0.05 ms so CPU can check draft 0 confidence BEFORE head!)
         #                  (2) gr_head_fp8 (FP8S draft head -> 1.5 ms instead of 3.1 ms BF16!)
@@ -301,7 +316,7 @@ class DSparkDrafter:
         if not self.loaded: return
         for b in self.blocks: b["win_kv"].fill(0)
 
-    def feed_main(self, h37, h38, h39, pos):
+    def feed_main(self, h37, h38, h39, pos, sync=True):
         m, g, hp = self.m, self.g, self.m.hp
         dim, hd, win = hp["dim"], hp["head_dim"], hp["window"]
         m._fp8(self.main_proj[0], h37, self.s_main[0])
@@ -312,20 +327,23 @@ class DSparkDrafter:
         m._rmsnorm(self.s_main[0], self.main_norm, self.s_tmp[0], dim); g.barrier()
         slot = pos % win
         for b in self.blocks:
-            m._fp8(b["wkv"], self.s_tmp[0], m.s_kv1); g.barrier()
-            m._rmsnorm(m.s_kv1, b["kv_norm"], m.s_kv1n, hd); g.barrier()
-            m._rope(m.s_kv1n, 1, hd, pos, False, 0); g.barrier()
-            g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [m.s_kv1n, b["win_kv"], slot, hd]); g.barrier()
-        g.finish()
+            m._fp8(b["wkv"], self.s_tmp[0], self.kv1[0]); g.barrier()
+            m._rmsnorm(self.kv1[0], b["kv_norm"], self.kv1n[0], hd); g.barrier()
+            m._rope(self.kv1n[0], 1, hd, pos, False, 0); g.barrier()
+            g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [self.kv1n[0], b["win_kv"], slot, hd]); g.barrier()
+        if sync:
+            g.finish()
+        else:
+            g._kick()
 
-    def feed_main_k(self, h37, h38, h39, K, pos0):
+    def feed_main_k(self, h37, h38, h39, K, pos0, sync=True):
         """Batched K-token feed_main (1 pass for all K accepted tokens, proper barrier ordering!)."""
         if K == 1:
-            return self.feed_main(h37[0], h38[0], h39[0], pos0)
+            return self.feed_main(h37[0], h38[0], h39[0], pos0, sync=sync)
         if K > 6:
             for off in range(0, K, 6):
                 ck = min(6, K - off)
-                self.feed_main_k(h37[off:off + ck], h38[off:off + ck], h39[off:off + ck], ck, pos0 + off)
+                self.feed_main_k(h37[off:off + ck], h38[off:off + ck], h39[off:off + ck], ck, pos0 + off, sync=(sync and off + ck >= K))
             return
         m, g, hp = self.m, self.g, self.m.hp
         dim, hd, win = hp["dim"], hp["head_dim"], hp["window"]
@@ -347,7 +365,10 @@ class DSparkDrafter:
             g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.kv1, b["kv_norm"], self.kv1n, hd, eps_b]); g.barrier()
             g.launch("k_rope_batch", (1, K, 1), (32, 1, 1), [self.kv1n, ct, st, 1, hd, hp["rope_dim"], pos0, 0]); g.barrier()
             g.launch("k_copy_slot_batch", (2, K, 1), (256, 1, 1), [self.kv1n, b["win_kv"], pos0, win - 1, hd]); g.barrier()
-        g.finish()
+        if sync:
+            g.finish()
+        else:
+            g._kick()
 
     def draft(self, anchor_token, pos, pmin=0.4, max_k=5, pcum=0.0, return_confs=False,
               temperature=0.0, top_p=1.0, top_k=0, draft_seed=0, return_q=False):
@@ -363,56 +384,57 @@ class DSparkDrafter:
         B = self.block_size
         lim_b = _fbits(hp["swiglu_limit"]); attn_sc = _fbits(hd ** -0.5)
 
-        in_toks = [anchor_token] + [self.noise_id] * (B - 1)
-        emb = (m.embed_u16[in_toks].astype(np.uint32) << 16).view(np.float32)
-        self.h0[:B] = emb[:, None, :]
+        _ds_prof = os.environ.get("ATHENA_DS_PROF") == "1"
+        if _ds_prof:
+            tp = {"init": 0.0, "attn": 0.0, "net": 0.0, "rt": 0.0, "moe": 0.0, "pre": 0.0, "head": 0.0, "mk": 0.0}
+            _t0 = time.perf_counter()
+        anc_emb = (m.embed_u16[anchor_token].astype(np.uint32) << 16).view(np.float32)
+        self.h0[0] = anc_emb[None, :]
+        self.h0[1:B] = self._noise_h0
         self.pre0[:B] = 0.0; self.pre0[:B, 0] = 1.0
+        struct.pack_into(f"<{B}I", self._pos_buf_mv, 0, *(pos + 1 + bi for bi in range(B)))
 
         n_win = min(pos + 1, win)
-        n_idx = n_win + B
-        row_ix = np.empty(n_idx, dtype=np.int32)
-        row_ix[:n_win] = m.s_win_idxs[:n_win]
-        row_ix[n_win:n_idx] = np.arange(win, win + B, dtype=np.int32)
-        self.idxs[:, :n_idx] = row_ix[None, :]
-        self.n_idxs[:] = n_idx
-        ct, st = m.rope_win
+        if not (n_win == win and self._last_n_win == win):
+            n_idx = n_win + B
+            row_ix = np.empty(n_idx, dtype=np.int32)
+            row_ix[:n_win] = m.s_win_idxs[:n_win]
+            row_ix[n_win:n_idx] = np.arange(win, win + B, dtype=np.int32)
+            self.idxs[:, :n_idx] = row_ix[None, :]
+            self.n_idxs[:] = n_idx
+            self._last_n_win = n_win
         xn_b = self.xn.ctypes.data; e1_b = self.eh1.ctypes.data; e3_b = self.eh3.ctypes.data
         ea_b = self.eha.ctypes.data; eo_b = self.eo.ctypes.data
+        if _ds_prof:
+            tp["init"] = time.perf_counter() - _t0
 
-        for s_idx, (b, (gr1, gr2, gr3_gate, gr3_sh, gr4)) in enumerate(zip(self.blocks, self._grs)):
-            g.graph_launch(gr1); g.barrier()
-            g.launch("k_rope_batch", (1, B, 1), (32, 1, 1), [self.kv1n, ct, st, 1, hd, hp["rope_dim"], pos + 1, 0])
-            g.launch("k_rope_batch", (lnh, B, 1), (32, 1, 1), [self.q, ct, st, lnh, hd, hp["rope_dim"], pos + 1, 0])
-            g.barrier()
-            for bi in range(B):
-                g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [self.kv1n[bi], b["win_kv"], win + bi, hd])
-            g.barrier()
-            # 1-dispatch batched 5-token attention!
-            g.launch("k_sparse_attn_2kv_batch", (lnh, B, 1), (256, 1, 1),
-                     [self.q, b["win_kv"], b["win_kv"], b["attn_sink"], self.idxs, self.n_idxs, self.ao, lnh, self.idx_stride, win + B, attn_sc])
-            g.barrier()
-            g.launch("k_rope_batch", (lnh, B, 1), (32, 1, 1), [self.ao, ct, st, lnh, hd, hp["rope_dim"], pos + 1, 1])
-            g.barrier()
-            g.graph_launch(gr2)
+        for s_idx, (b, (gr_attn, gr3_gate, gr3_sh, gr4)) in enumerate(zip(self.blocks, self._grs)):
+            if _ds_prof: _t0 = time.perf_counter()
+            g.graph_launch(gr_attn)
             if m.world > 1:
                 g.finish()
+                if _ds_prof: _t1 = time.perf_counter(); tp["attn"] += _t1 - _t0
                 m.link.exchange_raw(self._tx_mv, self._rx_mv)
+                if _ds_prof: tp["net"] += time.perf_counter() - _t1
             else:
                 g.barrier()
+                if _ds_prof: tp["attn"] += time.perf_counter() - _t0
 
             # Zero-drain overlapped FFN!
+            if _ds_prof: _t0 = time.perf_counter()
             g.graph_launch(gr3_gate)
             fence_r = g.submit()
             g.graph_launch(gr3_sh)
             g._kick()
             g.wait(fence_r)
 
-            gl = self.gate[:B]
+            gl = np.array(self.gate[:B], copy=True)
             sp = np.maximum(gl, 0.0) + np.log1p(np.exp(-np.abs(gl)))
             sc = np.sqrt(sp)
             top_e = np.sort(np.argpartition(-(sc + b["gate_b"][None, :]), self.top_k - 1, axis=-1)[:, :self.top_k], axis=-1)
             tw = np.take_along_axis(sc, top_e, axis=-1)
             tw = (tw / (np.sum(tw, axis=-1, keepdims=True) + 1e-20)) * hp["route_scale"]
+            if _ds_prof: _t1 = time.perf_counter(); tp["rt"] += _t1 - _t0; _t0 = _t1
 
             by_exp = {}
             for bi in range(B):
@@ -483,25 +505,39 @@ class DSparkDrafter:
                 g.launch("k_reduce_tok_bf16", ((dim + 511) // 512, B, 1), (256, 1, 1),
                          [self.sub, self.eo, self.tok_map, self.tok_cnt, self.tx_bf, dim])
                 g.finish()
+                if _ds_prof: _t1 = time.perf_counter(); tp["moe"] += _t1 - _t0
                 m.link.exchange_raw(self._tx_mv, self._rx_mv)
+                if _ds_prof: tp["net"] += time.perf_counter() - _t1
             else:
                 for tok, v in enumerate(tok_slots):
                     for sl_i in v:
                         g.launch("k_add_scaled", ((dim + 255) // 256, 1, 1), (256, 1, 1), [self.sub[tok], self.eo[sl_i], _fbits(1.0), dim]); g.barrier()
+                if _ds_prof: tp["moe"] += time.perf_counter() - _t0
             g.graph_launch(gr4); g.barrier()
 
-        # 1. Collapse + norm ONLY (0.05 ms!) -> check draft 0 confidence BEFORE running the 350 MB FP8 head!
+        # 1. Collapse + norm ONLY (0.05 ms!) -> check draft 0 confidence BEFORE running the 165 MB 4-bit head!
+        if _ds_prof: _t0 = time.perf_counter()
         g.graph_launch(self._gr_pre); g.finish()
         pmin_head = pcum if pcum > 0.0 else min(pmin, 0.25)
+        x_conf_dots = np.dot(np.array(self.x[:B], copy=True), self.conf_proj[:dim])
         mk0 = (self.mk_embed_u16[anchor_token].astype(np.uint32) << 16).view(np.float32)
-        c0_l = float(np.dot(self.conf_proj[:dim], self.x[0]) + np.dot(self.conf_proj[dim:], mk0))
+        c0_l = float(x_conf_dots[0] + np.dot(self.conf_proj[dim:], mk0))
         c0 = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, c0_l))))
+        if _ds_prof: tp["pre"] = time.perf_counter() - _t0
         if pmin_head > 0.0 and c0 < pmin_head:
+            if _ds_prof and m.rank == 0:
+                print("DS_PROF(cut0):", " ".join(f"{k}={v*1e3:.2f}" for k, v in tp.items()), f"tot={sum(tp.values())*1e3:.2f}", file=sys.stderr, flush=True)
             if return_q: return ([], [], [])
             return ([], []) if return_confs else []
 
-        # 2. Fast 4-bit draft head (~1.2 ms!)
-        g.graph_launch(self._gr_head); g.finish()
+        # 2. Fast 4-bit draft head + FUSED bi=0 Markov add in ONE submission (keeps logits[0] hot in 32 MB MALL!)
+        if _ds_prof: _t0 = time.perf_counter()
+        self.s_mk_e[:] = mk0
+        g.graph_launch(self._gr_head)
+        g.barrier()
+        g.launch("k_mk_i4_add", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1), [self.mk_i4, self.mk_sc4, self.s_mk_e, self.logits[0], m.local_vocab])
+        g.barrier()
+        if _ds_prof: g.finish(); tp["head"] = time.perf_counter() - _t0; _t0 = time.perf_counter()
 
         # 3. Sequential confidence check (BEFORE mk_head_w!) + Markov bias + greedy or p/q sampled token!
         drafts = []; confs = []; q_dists = []
@@ -510,20 +546,28 @@ class DSparkDrafter:
         do_samp = (temperature > 0.0)
         d_rng = np.random.default_rng(int(draft_seed)) if do_samp else None
         k_cap = max(64, min(256, int(top_k))) if (do_samp and top_k > 0) else 256
-        delta_q = 14.0 * max(1.0, float(temperature)) if do_samp else 14.0
+        # Narrower delta_q for 4-bit draft proposal q(x) avoids 64/wave overflow retries (target verify stays 100% exact!)
+        delta_q = 6.5 * max(1.0, float(temperature)) if do_samp else 6.5
         for bi in range(min(B, max_k)):
-            mk_e = mk0 if bi == 0 else (self.mk_embed_u16[prev_tok].astype(np.uint32) << 16).view(np.float32)
-            conf_l = c0_l if bi == 0 else float(np.dot(self.conf_proj[:dim], self.x[bi]) + np.dot(self.conf_proj[dim:], mk_e))
-            conf = c0 if bi == 0 else 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, conf_l))))
-            cum_p *= conf
-            if pcum > 0.0:
-                if cum_p < pcum: break
+            if bi == 0:
+                conf = c0
+                cum_p *= conf
+                if pcum > 0.0:
+                    if cum_p < pcum: break
+                else:
+                    if pmin_head > 0.0 and conf < pmin_head: break
             else:
-                th = pmin_head if bi == 0 else pmin
-                if th > 0.0 and conf < th: break
-            self.s_mk_e[:] = mk_e
-            g.launch("k_mk_i4_add", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1), [self.mk_i4, self.mk_sc4, self.s_mk_e, self.logits[bi], m.local_vocab])
-            g.barrier()
+                mk_e = (self.mk_embed_u16[prev_tok].astype(np.uint32) << 16).view(np.float32)
+                conf_l = float(x_conf_dots[bi] + np.dot(self.conf_proj[dim:], mk_e))
+                conf = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, conf_l))))
+                cum_p *= conf
+                if pcum > 0.0:
+                    if cum_p < pcum: break
+                else:
+                    if pmin > 0.0 and conf < pmin: break
+                self.s_mk_e[:] = mk_e
+                g.launch("k_mk_i4_add", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1), [self.mk_i4, self.mk_sc4, self.s_mk_e, self.logits[bi], m.local_vocab])
+                g.barrier()
             if not do_samp:
                 nxt = m.greedy_token(self.logits[bi])
                 q_dists.append(None)
@@ -553,6 +597,9 @@ class DSparkDrafter:
                 q_dists.append((gids, qp))
             drafts.append(nxt); confs.append(conf)
             prev_tok = nxt
+        if _ds_prof and m.rank == 0:
+            tp["mk"] = time.perf_counter() - _t0
+            print(f"DS_PROF(n={len(drafts)}):", " ".join(f"{k}={v*1e3:.2f}" for k, v in tp.items()), f"tot={sum(tp.values())*1e3:.2f}", file=sys.stderr, flush=True)
         if return_q:
             return drafts, confs, q_dists
         return (drafts, confs) if return_confs else drafts

@@ -1082,9 +1082,14 @@ class VerifyRunner:
             pos0, K, st_bak, st_snaps = lv
             n_acc = max(0, min(K, new_pos - pos0))
             if n_acc > 0:
-                dst_idx = [(pos0 + j) % win for j in range(n_acc)]
-                for d in m.layers:
-                    d["win_kv"][dst_idx] = d["win_kv"][win:win + n_acc]
+                s0 = pos0 % win
+                if s0 + n_acc <= win:
+                    for d in m.layers:
+                        d["win_kv"][s0:s0 + n_acc] = d["win_kv"][win:win + n_acc]
+                else:
+                    dst_idx = [(pos0 + j) % win for j in range(n_acc)]
+                    for d in m.layers:
+                        d["win_kv"][dst_idx] = d["win_kv"][win:win + n_acc]
             if n_acc < K and ((pos0 + n_acc) & 1) == 1:
                 even_ti = n_acc - 1
                 for L in self._comp_r2_layers:

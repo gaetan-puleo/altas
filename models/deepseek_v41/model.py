@@ -3108,7 +3108,7 @@ class DeepSeekV41:
                 )
             elif op == CMD_DSPARK_FEED_K:
                 k_acc, pos0 = struct.unpack('<ii', payload)
-                self.dspark.feed_main_k(self._vf_runner.cap_h[0], self._vf_runner.cap_h[1], self._vf_runner.cap_h[2], k_acc, pos0)
+                self.dspark.feed_main_k(self._vf_runner.cap_h[0], self._vf_runner.cap_h[1], self._vf_runner.cap_h[2], k_acc, pos0, sync=False)
             elif op == CMD_REWIND:
                 (new_pos,) = struct.unpack('<i', payload)
                 if self._vf_runner is not None:

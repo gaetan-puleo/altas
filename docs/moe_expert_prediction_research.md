@@ -289,6 +289,12 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
 - **DSpark `k_cap`** réduit de `256 → max(64, top_k)` (4× moins d'octets USB4 par position de draft).
 - **`--cache-gb 108 --preload-gb 106` + `ATHENA_MIN_FREE_GB=3.5` + `ATHENA_DSPARK_PCUM=0.08`** : `6 112` experts/rang (**79,6 %** des 15 360 experts résidents en RAM, `MemAvailable` `3,8 / 3,5 Go`, 0 swap). Sur 6 tours × 256 tok (`T=1.0`, médecine) : **chaque tour > 20 tok/s dès le tour 1** (`20,09` au T1, moy. `20,61 tok/s`, **`0` reread**, `13,31 GB` au T1 vs `16,3–18,3 GB` avant).
 
+#### 3.5.8 Optimisation DSpark (`dspark.py`, `batch.py`, `verify.py`, `model.py` — 100 % lossless)
+- Attention PM4 fusionnée en 1 graphe `gr_attn` sur les 3 couches DSpark (`k_rope_multi` + `k_copy_slot_batch` remplaçant 30 launches Python), `_noise_h0` précalculé et `self.idxs` mis en cache (`init` : `0,54 → 0,09 ms`).
+- Fusion `k_head_i4_t5` + `k_mk_i4_add(0)` dans une seule soumission GPU (garde `logits[0]` dans le cache MALL 32 Mo) + `delta_q=6.5` + `x_conf_dots` batché (`head+mk` : `3,11 → 2,25 ms`).
+- `feed_main_k(..., sync=False)` asynchrone recouvert par `vf.commit()` contigu (`feed` : `0,73 → 0,27 ms`, `commit_rew` : `0,19 → 0,14 ms`) + `m.gpu.finish()` avant copie CPU dans `DS41KVSlot.copy_from_active()`.
+- Total DSpark (`draft + feed + commit`) : **`10,38 ms → 8,50 ms`** (`−1,88 ms/step`, `−18,1 %`), **100 % bit-exact** (`191/192` Top-1, `64/64` préfixe identique prose FR & code Python).
+
 ---
 
 ## 4. Papiers DeepSeek-V4 / V4.1 / CED / Engram / DSpark
