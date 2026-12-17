@@ -8,7 +8,7 @@ Saturated decode-path verification:
   - Zero-drain overlapped FFN (gr3_gate -> submit -> gr3_sh enqueued immediately behind!)
   - Zero-header exchange_raw() BF16 allreduce + 54%/46% bandwidth-balanced distinct-expert assignment!
 """
-import math, struct, time
+import math, os, struct, time
 import numpy as np
 from athena_kfd import MEM_CACHED
 
@@ -287,7 +287,9 @@ class VerifyRunner:
         st_bak = {L: (m.layers[L]["comp_kv_st"].copy(), m.layers[L]["comp_sc_st"].copy()) for L in self._comp_r2_layers}
         st_snaps = {}
 
-        T = {"engram": 0.0, "attn": 0.0, "comp_idx": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0, "head": 0.0}
+        if os.environ.get("ATHENA_PROFILE") == "1":
+            profile = True
+        T = {"engram": 0.0, "read": 0.0, "attn": 0.0, "comp_idx": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0, "head": 0.0}
         eng_all = [m.engram_hasher.step(tid) for tid in token_ids]
         emb = (m.embed_u16[token_ids].astype(np.uint32) << 16).view(np.float32)
         self.h0[:K] = emb[:, None, :]
@@ -333,9 +335,11 @@ class VerifyRunner:
             # 0. Single-pass multi-token Engram
             if d["has_engram"]:
                 t0 = time.perf_counter()
+                hids_all = np.stack([eng_all[ti][d["eng_idx"]] for ti in range(K)], axis=0)
+                rows_all = m._engram_fetch_rows(d, hids_all, tag=8600 + L)
+                es_all = d["eng_es"][hids_all]
                 for ti in range(K):
-                    hids = eng_all[ti][d["eng_idx"]]
-                    deq = E4M3[d["eng_ew"][hids]].reshape(24, 8, 32) * EXP2_E8M0[d["eng_es"][hids]][:, :, None]
+                    deq = E4M3[rows_all[ti]].reshape(24, 8, 32) * EXP2_E8M0[es_all[ti]][:, :, None]
                     self.eng_in[ti] = deq.reshape(-1)
                 if m.world > 1:
                     self._fp8_k(d["eng_wkv"], self.eng_in, self.eng_loc, K, ys=m.eng_ex_n)
@@ -491,7 +495,9 @@ class VerifyRunner:
             tok_slots = [[] for _ in range(K)]
             if by_exp:
                 eids = sorted(by_exp.keys())
+                tr0 = time.perf_counter()
                 slots = m._fetch_experts_parallel(L, eids, is_prefill=is_prefill)
+                T["read"] += time.perf_counter() - tr0
                 jobs = []; cur = 0
                 w_l = []; s_l = []; x_l = []; y_l = []
                 w2_l = []; s2_l = []; x2_l = []; y2_l = []
@@ -597,7 +603,12 @@ class VerifyRunner:
         self._last_verify = (pos0, K, st_bak, st_snaps)
         if profile:
             tot = sum(T.values())
-            print(f"  verify(K={K}) profile:", " | ".join(f"{k}={v*1e3:.1f}ms" for k, v in sorted(T.items(), key=lambda x: -x[1])), f"| sum={tot*1e3:.1f}ms", flush=True)
+            msg = f"  verify(K={K}) profile: " + " | ".join(f"{k}={v*1e3:.1f}ms" for k, v in sorted(T.items(), key=lambda x: -x[1])) + f" | sum={tot*1e3:.1f}ms"
+            print(msg, flush=True)
+            pf = os.environ.get("ATHENA_PROFILE_FILE")
+            if pf:
+                with open(f"{pf}.{m.rank}", "a") as fh:
+                    fh.write(msg + "\n")
         return out_res
 
     def commit(self, new_pos):

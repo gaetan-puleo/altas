@@ -604,11 +604,12 @@ class BatchDecodeRunner:
         for L, (d, (gr1, gr2, gr3_g, gr3_s, gr4)) in enumerate(zip(m.layers, layer_grs)):
             # 0. Multi-token Engram (L=1, 14) — 100% GPU k_wmma_fp8_v3 when N >= 7!
             if d["has_engram"]:
+                hids_all = np.stack([eng_all[ti][d["eng_idx"]] for ti in range(N)], axis=0)
+                rows_all = m._engram_fetch_rows(d, hids_all, tag=8700 + L)
+                es_all = d["eng_es"][hids_all]
                 if N >= 7:
-                    for ti in range(N):
-                        hids = eng_all[ti][d["eng_idx"]]
-                        self.md_eng_ew[ti] = d["eng_ew"][hids].reshape(6144)
-                        self.md_eng_es[ti] = d["eng_es"][hids].reshape(192)
+                    self.md_eng_ew[:N] = rows_all.reshape(N, 6144)
+                    self.md_eng_es[:N] = es_all.reshape(N, 192)
                     w_e, r_e, k_e = d["eng_wkv"]
                     g.launch("k_engram_deq_bf16", (192, N, 1), (32, 1, 1), [self.md_eng_ew, self.md_eng_es, self.md_xbf, N])
                     g.barrier()
@@ -637,8 +638,7 @@ class BatchDecodeRunner:
                     for c0, c1 in chunks:
                         ck = c1 - c0
                         for ti in range(ck):
-                            hids = eng_all[c0 + ti][d["eng_idx"]]
-                            deq = E4M3[d["eng_ew"][hids]].reshape(24, 8, 32) * EXP2_E8M0[d["eng_es"][hids]][:, :, None]
+                            deq = E4M3[rows_all[c0 + ti]].reshape(24, 8, 32) * EXP2_E8M0[es_all[c0 + ti]][:, :, None]
                             vf.eng_in[ti] = deq.reshape(-1)
                         if m.world > 1:
                             vf._fp8_k(d["eng_wkv"], vf.eng_in, vf.eng_loc, ck, ys=m.eng_ex_n); g.barrier()
@@ -1289,10 +1289,11 @@ class BatchDecodeRunner:
                 g.launch("k_hc_mean", ((dim + 255) // 256, B, 1), (256, 1, 1), [self.lg_h0, self.lg_cap_h[L - 37], dim])
             # 0. 100% GPU Engram (L=1, 14)
             if d["has_engram"]:
-                for b in range(B):
-                    hids = eng_all[b][d["eng_idx"]]
-                    self.lg_eng_ew[b] = d["eng_ew"][hids].reshape(6144)
-                    self.lg_eng_es[b] = d["eng_es"][hids].reshape(192)
+                hids_all = np.stack([eng_all[b][d["eng_idx"]] for b in range(B)], axis=0)
+                rows_all = m._engram_fetch_rows(d, hids_all, tag=8800 + L)
+                es_all = d["eng_es"][hids_all]
+                self.lg_eng_ew[:B] = rows_all.reshape(B, 6144)
+                self.lg_eng_es[:B] = es_all.reshape(B, 192)
                 if B < M_pad: self.lg_xbf[B * 6144:M_pad * 6144] = 0
                 w_e, r_e, k_e = d["eng_wkv"]
                 g.launch("k_engram_deq_bf16", (192, B, 1), (32, 1, 1), [self.lg_eng_ew, self.lg_eng_es, self.lg_xbf, B])
@@ -1667,9 +1668,11 @@ class BatchDecodeRunner:
         for L, (d, (gr1, gr2, gr3_gate, gr3_sh, gr4)) in enumerate(zip(m.layers, layer_grs)):
             # 0. Multi-conversation Engram
             if d["has_engram"]:
+                hids_all = np.stack([eng_all[b][d["eng_idx"]] for b in range(B)], axis=0)
+                rows_all = m._engram_fetch_rows(d, hids_all, tag=8900 + L)
+                es_all = d["eng_es"][hids_all]
                 for b in range(B):
-                    hids = eng_all[b][d["eng_idx"]]
-                    deq = E4M3[d["eng_ew"][hids]].reshape(24, 8, 32) * EXP2_E8M0[d["eng_es"][hids]][:, :, None]
+                    deq = E4M3[rows_all[b]].reshape(24, 8, 32) * EXP2_E8M0[es_all[b]][:, :, None]
                     vf.eng_in[b] = deq.reshape(-1)
                 if m.world > 1:
                     vf._fp8_k(d["eng_wkv"], vf.eng_in, vf.eng_loc, B, ys=m.eng_ex_n)

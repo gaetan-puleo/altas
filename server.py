@@ -130,6 +130,12 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
                         "transport": transport if two_machines else "local",
                         "dspark": bool(dspark), "max_seq": model.max_seq,
                         "kernels": len(gpu.kt), **st,
+                        "expert_cache": {
+                            "hits": getattr(model, "exp_hits", 0),
+                            "misses": getattr(model, "exp_misses", 0),
+                            "size": len(getattr(model, "exp_cache", {})),
+                            "max": getattr(model, "max_cached_experts", 0),
+                        },
                     })
                 elif path == "/v1/models":
                     self._json(200, {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "athena"}]})

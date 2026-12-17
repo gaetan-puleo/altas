@@ -13,6 +13,7 @@ so packing each compact row into 1 byte (8 x 1-bit codes) + an exception table i
 Total ~1.0 GB for the 2 layers (vs 1.54 GB at 2-bit), with microsecond lookups and zero
 page faults. Legacy 2-bit tables (packed shape (N,2)) remain supported by the loader.
 """
+import collections
 import ctypes
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -259,10 +260,10 @@ class EngramScaleTable:
 
 class EngramWeightTable:
     """Read-optimized Engram FP8 weight table: scatter-gather random rows with parallel O_RDONLY
-    buffered pread (16-32 NVMe reads in flight) instead of sequential mmap page faults.
+    buffered pread + small host LRU row cache (lossless, adaptive to actual n-gram traffic).
     Native fancy indexing `tab[hids]` returns shape hids.shape + (row_bytes,)."""
 
-    def __init__(self, path, data_offset, shape, workers=24):
+    def __init__(self, path, data_offset, shape, workers=32, cache_rows=None):
         self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         self.base = int(data_offset)
         self.shape = tuple(int(s) for s in shape)
@@ -271,6 +272,12 @@ class EngramWeightTable:
         if self.row_bytes <= 0:
             raise ValueError(shape)
         self.workers = int(workers)
+        if cache_rows is None:
+            cache_rows = int(os.environ.get("ATHENA_ENGRAM_ROW_CACHE", "0"))
+        self.cache_rows = max(0, int(cache_rows))
+        self._cache = collections.OrderedDict() if self.cache_rows else None
+        self.hits = 0
+        self.misses = 0
         self._pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="engram-w")
 
     def _read_group(self, offs):
@@ -278,29 +285,61 @@ class EngramWeightTable:
         rb = self.row_bytes
         return b"".join(os.pread(fd, rb, o) for o in offs)
 
+    def _read_rows(self, offs):
+        n = len(offs)
+        rb = self.row_bytes
+        if n <= 2:
+            fd = self.fd
+            return b"".join(os.pread(fd, rb, o) for o in offs)
+        n_tasks = min(n, self.workers)
+        gs = (n + n_tasks - 1) // n_tasks
+        groups = [offs[i:i + gs] for i in range(0, n, gs)]
+        return b"".join(self._pool.map(self._read_group, groups))
+
     def __getitem__(self, hids):
         ids = np.asarray(hids)
         flat = ids.reshape(-1)
         if flat.dtype != np.int64:
             flat = flat.astype(np.int64, copy=False)
         n = flat.size
+        rb = self.row_bytes
         if n == 0:
-            return np.empty(ids.shape + (self.row_bytes,), dtype=np.uint8)
-        # Batch with duplicate rows (prefill/verify) benefits from dedup; single decode (24) skips overhead.
-        if n >= 256:
+            return np.empty(ids.shape + (rb,), dtype=np.uint8)
+        # Batch lookups (verify/prefill/batched decode) dedup repeated n-gram rows; single
+        # decode token (24 rows) keeps the low-overhead direct path.
+        if n >= 32:
             uniq, inv = np.unique(flat, return_inverse=True)
-            offs = (self.base + uniq * self.row_bytes).tolist()
-            n_tasks = min(len(offs), self.workers * 4)
-            gs = (len(offs) + n_tasks - 1) // n_tasks
-            groups = [offs[i:i + gs] for i in range(0, len(offs), gs)]
-            raw = b"".join(self._pool.map(self._read_group, groups))
-            arr = np.frombuffer(raw, dtype=np.uint8).reshape(len(offs), self.row_bytes)
-            out = arr[inv]
         else:
-            offs = (self.base + flat * self.row_bytes).tolist()
-            n_tasks = min(n, self.workers * 2)
-            gs = (n + n_tasks - 1) // n_tasks
-            groups = [offs[i:i + gs] for i in range(0, n, gs)]
-            raw = b"".join(self._pool.map(self._read_group, groups))
-            out = np.frombuffer(raw, dtype=np.uint8).reshape(n, self.row_bytes)
-        return out.reshape(ids.shape + (self.row_bytes,))
+            uniq, inv = flat, None
+        nu = uniq.size
+        cache = self._cache
+        if cache is None:
+            offs = (self.base + uniq * rb).tolist()
+            raw = self._read_rows(offs)
+            out = np.frombuffer(raw, dtype=np.uint8).reshape(nu, rb)
+        else:
+            out = np.empty((nu, rb), dtype=np.uint8)
+            miss_pos = []
+            miss_ids = []
+            for i, rid in enumerate(uniq.tolist()):
+                val = cache.get(rid)
+                if val is not None:
+                    out[i] = np.frombuffer(val, dtype=np.uint8)
+                    cache.move_to_end(rid)
+                    self.hits += 1
+                else:
+                    miss_pos.append(i)
+                    miss_ids.append(rid)
+                    self.misses += 1
+            if miss_ids:
+                offs = [self.base + rid * rb for rid in miss_ids]
+                raw = self._read_rows(offs)
+                arr = np.frombuffer(raw, dtype=np.uint8).reshape(len(offs), rb)
+                out[miss_pos] = arr
+                for rid, row in zip(miss_ids, arr):
+                    cache[rid] = row.tobytes()
+                    if len(cache) > self.cache_rows:
+                        cache.popitem(last=False)
+        if inv is not None:
+            out = out[inv]
+        return out.reshape(ids.shape + (rb,))

@@ -273,10 +273,9 @@ class DPBatchRunner:
             # 0. 100% LOCAL Engram (ZERO network!)
             if d["has_engram"]:
                 t0 = time.perf_counter()
-                for b in range(B_loc):
-                    hids = eng_all[b][d["eng_idx"]]
-                    self.eng_ew[b] = d["eng_ew"][hids].reshape(6144)
-                    self.eng_es[b] = d["eng_es"][hids].reshape(192)
+                hids_all = np.stack([eng_all[b][d["eng_idx"]] for b in range(B_loc)], axis=0)
+                self.eng_ew[:B_loc] = d["eng_ew"][hids_all].reshape(B_loc, 6144)
+                self.eng_es[:B_loc] = d["eng_es"][hids_all].reshape(B_loc, 192)
                 if B_loc < M64: self.xbf[B_loc * 6144:M64 * 6144] = 0
                 w_e, r_e, k_e = dw["eng_wkv"]
                 g.launch("k_engram_deq_bf16", (192, B_loc, 1), (32, 1, 1), [self.eng_ew, self.eng_es, self.xbf, B_loc]); g.barrier()

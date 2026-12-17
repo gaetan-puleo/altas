@@ -7,7 +7,7 @@ Implements Section 2.2 & 3.2.2 of DeepSeek_V41_Tech_Report.pdf:
     Halves total prefill FLOPs, expert reads, and network allreduce for M >> 128!
   - GPU-side BF16 allreduce (k_f32_to_bf16 -> dual-cable Thunderbolt -> k_bf16_add_f32): ZERO CPU conversion!
 """
-import math, struct, sys, time
+import math, os, struct, sys, time
 import numpy as np
 from athena_kfd import MEM_CACHED
 
@@ -682,7 +682,9 @@ class PrefillRunner:
                 order = np.argsort(le, kind="stable"); le, lt, lw = le[order], lt[order], lw[order]
                 uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
                 n_all = len(lt); self.g_idx[:n_all] = lt
+                tr0 = time.perf_counter()
                 slots = m._fetch_experts_parallel(L, uniq_e.tolist(), is_prefill=True)
+                T["read"] += time.perf_counter() - tr0
                 ord_t = np.argsort(lt, kind="stable"); lt_s = lt[ord_t]
                 t_cnt = np.bincount(lt_s, minlength=M_full).astype(np.uint32)
                 t_cnt_i = t_cnt.astype(np.int64)
@@ -827,7 +829,7 @@ class PrefillRunner:
         attn_scale = _fbits(hd ** -0.5)
         enc_layers = hp["n_layers"] // 2  # 20 encoder layers (0..19), 20 decoder layers (20..39)
 
-        T = {"engram": 0.0, "hc": 0.0, "attn": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0}
+        T = {"engram": 0.0, "read": 0.0, "hc": 0.0, "attn": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0}
         m.engram_hasher.reset()
         eng_all = np.stack([m.engram_hasher.step(tid) for tid in token_ids], axis=0)
 
@@ -906,7 +908,7 @@ class PrefillRunner:
             if d["has_engram"]:
                 t0 = time.perf_counter()
                 hids = eng_all[pos_off:pos_off + M, d["eng_idx"], :]
-                self.eng_ew_u8[:M] = d["eng_ew"][hids].reshape(M, 6144)
+                self.eng_ew_u8[:M] = m._engram_fetch_rows(d, hids, tag=8300 + L).reshape(M, 6144)
                 self.eng_es_u8[:M] = d["eng_es"][hids].reshape(M, 192)
                 if M_pad > M:
                     self.x_bf[M * 6144:M_pad * 6144] = 0
@@ -1101,7 +1103,9 @@ class PrefillRunner:
                 uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
                 n_all = len(lt)
                 self.g_idx[:n_all] = lt
+                tr0 = time.perf_counter()
                 slots = m._fetch_experts_parallel(L, uniq_e.tolist(), is_prefill=True)
+                T["read"] += time.perf_counter() - tr0
 
                 # Vectorized per-token reduction table (0.04 ms vs 2.1 ms Python loop!)
                 ord_t = np.argsort(lt, kind="stable")
@@ -1196,7 +1200,12 @@ class PrefillRunner:
         g.launch("k_argmax_batch", (1, 1, 1), (256, 1, 1), [m.s_logits, m.s_am_id, m.s_am_val, m.local_vocab])
         g.finish()
         m.pos = M_full
-        if profile:
+        if profile or os.environ.get("ATHENA_PROFILE") == "1":
             tot = sum(T.values())
-            print("  CED prefill profile:", " | ".join(f"{k}={v*1e3:.0f}ms" for k, v in sorted(T.items(), key=lambda x: -x[1])), f"| sum={tot*1e3:.0f}ms")
+            msg = "  CED prefill profile: " + " | ".join(f"{k}={v*1e3:.0f}ms" for k, v in sorted(T.items(), key=lambda x: -x[1])) + f" | sum={tot*1e3:.0f}ms"
+            print(msg)
+            pf = os.environ.get("ATHENA_PROFILE_FILE")
+            if pf:
+                with open(f"{pf}.{m.rank}", "a") as fh:
+                    fh.write(msg + "\n")
         return m.s_logits

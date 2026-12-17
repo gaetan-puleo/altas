@@ -311,7 +311,7 @@ class DeepSeekV41:
 
     def _engram_weight_table(self, name):
         """Read-optimized Engram FP8 weight table via parallel scatter-gather pread (no 98 GB mmap)."""
-        workers = int(os.environ.get("ATHENA_ENGRAM_WORKERS", "24"))
+        workers = int(os.environ.get("ATHENA_ENGRAM_WORKERS", "64"))
         if self._packed is not None:
             h = self._packed["tensors"][name]
             lo, hi = h["data_offsets"]
@@ -380,6 +380,43 @@ class DeepSeekV41:
         except Exception as e:
             print(f"[rank {self.rank}] could not save engram scale cache: {e}", file=sys.stderr, flush=True)
         return tab
+
+    def _eng_row_rx_buf(self, nbytes):
+        buf = getattr(self, "_eng_row_rx", None)
+        if buf is None or len(buf) < nbytes:
+            buf = bytearray(max(nbytes, 64 << 10))
+            self._eng_row_rx = buf
+        return memoryview(buf)[:nbytes]
+
+    def _eng_row_zero_buf(self, nbytes):
+        buf = getattr(self, "_eng_row_zero", None)
+        if buf is None or len(buf) < nbytes:
+            buf = bytearray(max(nbytes, 64 << 10))
+            self._eng_row_zero = buf
+        return memoryview(buf)[:nbytes]
+
+    def _engram_fetch_rows(self, d, hids, tag):
+        """Fetch Engram embedding rows for `hids` (shape (...,24)) in lockstep on both ranks.
+        In 2-machine mode only rank 0 reads the (sparse, replicated) FP8 weight table and ships
+        the tiny rows to rank 1 over USB4: halves random-read syscalls/bytes and avoids the
+        slower peer NVMe in the critical path. Bit-identical values on both ranks."""
+        ew = d["eng_ew"]
+        if self.world == 1:
+            return ew[hids]
+        if self.rank == 0:
+            rows = ew[hids]
+            tx = memoryview(rows).cast("B")
+            rx = self._eng_row_rx_buf(tx.nbytes)
+            self.link.exchange_bytes(tx, rx, tag=tag)
+            return rows
+        shape = tuple(hids.shape) + (ew.row_bytes,)
+        nbytes = 1
+        for s in shape:
+            nbytes *= int(s)
+        tx = self._eng_row_zero_buf(nbytes)
+        rx = self._eng_row_rx_buf(nbytes)
+        self.link.exchange_bytes(tx, rx, tag=tag)
+        return np.frombuffer(rx, dtype=np.uint8).reshape(shape).copy()
 
     def _pread_tensor_into(self, name, dst_u8):
         """Read tensor directly from NVMe via os.pread + POSIX_FADV_DONTNEED (zero page-cache pollution!)."""
@@ -1213,10 +1250,15 @@ class DeepSeekV41:
                 slot[idx][:nb] = buf[t_lo - a_lo : t_hi - a_lo]
 
     def _preload_hot_experts(self):
-        """Disjointly preload the top popular experts from ds41-pop.f32 (or ATHENA_POP) across rank 0 & rank 1 in parallel."""
-        pop_path = os.path.join(self.path, os.environ.get("ATHENA_POP", "ds41-pop.f32"))
+        """Disjointly preload the top popular experts from the configured preload map
+        (ATHENA_PRELOAD_MAP, falling back to ATHENA_POP / ds41-pop.f32) across rank 0 & rank 1."""
+        pop_name = (os.environ.get("ATHENA_PRELOAD_MAP")
+                    or os.environ.get("ATHENA_POP")
+                    or "ds41-pop.f32")
+        pop_path = os.path.join(self.path, pop_name)
         if not os.path.exists(pop_path):
             return
+        print(f"[rank {self.rank}] preload map: {pop_name}", file=sys.stderr, flush=True)
         pop = np.fromfile(pop_path, dtype=np.float32)
         if pop.size == self.hp["n_layers"] * self.hp["n_routed"]:
             p2 = pop.reshape(self.hp["n_layers"], self.hp["n_routed"])
@@ -1728,7 +1770,8 @@ class DeepSeekV41:
             # 1. Engram (layers 1 & 14)
             if d["has_engram"]:
                 hids = eng_hashes[d["eng_idx"]]
-                deq = E4M3[d["eng_ew"][hids]].reshape(24, 8, 32) * EXP2_E8M0[d["eng_es"][hids]][:, :, None]
+                ew_rows = self._engram_fetch_rows(d, hids, tag=8500 + L)
+                deq = E4M3[ew_rows].reshape(24, 8, 32) * EXP2_E8M0[d["eng_es"][hids]][:, :, None]
                 self.s_eng_in[:] = deq.reshape(-1)
                 if self.world > 1:
                     self._fp8(d["eng_wkv"], self.s_eng_in, self.s_eng_loc)
