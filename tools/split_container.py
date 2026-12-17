@@ -112,7 +112,7 @@ def _scale_parts(meta):
 
 
 def _copy_support_files(weights_dir, runtime_dir, extra_exclude=()):
-    skip_exact = {"model.altas", "common.altas", "model.athena", "common.athena", "model.safetensors.index.json",
+    skip_exact = {"model.altas", "common.altas", "model.safetensors.index.json",
                   "repack", "repack_v2"}
     skip_prefixes = ("slim-", "engram_scales", "experts_rank") + tuple(extra_exclude)
     for name in os.listdir(weights_dir):
@@ -138,7 +138,7 @@ def split_container(container, out_dir, ranks, rank_pattern="experts_rank{rank}.
     os.makedirs(out_dir, exist_ok=True)
     t_start = time.time()
     hdr, _ = read_header(container)
-    if hdr.get("format") not in ("altas-pack", "athena-pack") or int(hdr.get("version", 0)) != 1:
+    if hdr.get("format") != "altas-pack" or int(hdr.get("version", 0)) != 1:
         raise SystemExit(f"not an altas-pack v1 container: {container}")
     exp = hdr.get("experts") or {}
     if exp.get("mode") == "split":

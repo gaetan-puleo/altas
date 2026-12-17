@@ -316,7 +316,7 @@ def create_runtime_dir(weights_src, out_file, runtime_dir):
         os.remove(link_p)
     os.symlink(os.path.abspath(out_file), link_p)
     for name in os.listdir(weights_src):
-        if name.endswith(".safetensors") or name.startswith("model.safetensors.index") or name in ("repack", "repack_v2", "model.altas", "model.athena", "common.altas", "common.athena"):
+        if name.endswith(".safetensors") or name.startswith("model.safetensors.index") or name in ("repack", "repack_v2", "model.altas", "common.altas"):
             continue
         if name.startswith("slim-") or name.startswith("engram_scales"):
             continue

@@ -30,7 +30,7 @@ def main():
     weights = os.path.abspath(a.weights)
     path = os.path.abspath(a.container)
     hdr, data_start = read_header(path)
-    assert hdr.get("format") in ("altas-pack", "athena-pack") and int(hdr.get("version", 0)) == 1
+    assert hdr.get("format") == "altas-pack" and int(hdr.get("version", 0)) == 1
     wmap = json.load(open(os.path.join(weights, "model.safetensors.index.json")))["weight_map"]
     cf = open(path, "rb")
 
@@ -140,7 +140,7 @@ def main():
             if not os.path.isfile(rp):
                 continue
             rh, rh_hl = read_header(rp)
-            if (rh.get("format") not in ("altas-experts", "athena-experts") or int(rh.get("version", 0)) != 1 or
+            if (rh.get("format") != "altas-experts" or int(rh.get("version", 0)) != 1 or
                     int(rh.get("rank", -1)) != r or rh.get("layout") != exp.get("layout") or
                     int(rh.get("weights_bytes", -1)) != wb or int(rh.get("slot_bytes", -1)) != sb):
                 raise SystemExit(f"bad split expert header {rp}")

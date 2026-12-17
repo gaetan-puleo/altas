@@ -222,12 +222,9 @@ class DeepSeekV41:
         self._packed_raw_fd = None
         packed_p = os.path.join(weights_dir, "model.altas")
         common_p = os.path.join(weights_dir, "common.altas")
-        # Legacy pre-rename container names (model.athena / common.athena) remain readable.
-        packed_legacy = os.path.join(weights_dir, "model.athena")
-        common_legacy = os.path.join(weights_dir, "common.athena")
         sel_packed = None
         if os.environ.get("ALTAS_PACKED", "1") != "0":
-            for cand in (packed_p, common_p, packed_legacy, common_legacy):
+            for cand in (packed_p, common_p):
                 if os.path.isfile(cand):
                     sel_packed = cand
                     break
@@ -236,9 +233,9 @@ class DeepSeekV41:
             with open(sel_packed, "rb") as fh:
                 hl = struct.unpack("<Q", fh.read(8))[0]
                 self._packed = json.loads(fh.read(hl))
-            if self._packed.get("format") not in ("altas-pack", "athena-pack") or int(self._packed.get("version", 0)) != 1:
+            if self._packed.get("format") != "altas-pack" or int(self._packed.get("version", 0)) != 1:
                 raise RuntimeError(f"unsupported packed container {sel_packed}")
-            if os.path.basename(sel_packed) in ("common.altas", "common.athena"):
+            if os.path.basename(sel_packed) == "common.altas":
                 if (self._packed.get("experts") or {}).get("mode") != "split":
                     raise RuntimeError(f"common.altas without split expert metadata: {sel_packed}")
             self.index = {name: os.path.basename(sel_packed) for name in self._packed["tensors"]}
@@ -1178,7 +1175,7 @@ class DeepSeekV41:
                 with open(rpath, "rb") as fh:
                     hl = struct.unpack("<Q", fh.read(8))[0]
                     rh = json.loads(fh.read(hl))
-                if (rh.get("format") not in ("altas-experts", "athena-experts") or int(rh.get("version", 0)) != 1 or
+                if (rh.get("format") != "altas-experts" or int(rh.get("version", 0)) != 1 or
                         int(rh.get("rank", -1)) != self.rank or
                         rh.get("layout") != exp.get("layout") or
                         int(rh.get("weights_bytes", -1)) != int(exp["weights_bytes"]) or
