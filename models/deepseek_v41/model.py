@@ -404,16 +404,40 @@ class DeepSeekV41:
             self._eng_row_zero = buf
         return memoryview(buf)[:nbytes]
 
-    def _engram_fetch_rows(self, d, hids, tag):
+    def _engram_prefetch_start(self, layer_hids):
+        """Kick off deterministic background SSD reads for upcoming Engram layers (L=1, 14) on rank 0.
+        Uses a 1-worker coordinator so Layer 1 finishes with full NVMe IOPS during Layer 0, then
+        Layer 14 streams completely behind Layers 1..13. 100% bit-identical to synchronous fetch."""
+        if os.environ.get("ATHENA_ENGRAM_PREFETCH", "1") == "0":
+            return
+        if self.world > 1 and self.rank != 0:
+            return
+        pool = getattr(self, "_eng_pf_pool", None)
+        if pool is None:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="eng-pf")
+            self._eng_pf_pool = pool
+        futs = getattr(self, "_eng_pf_futs", None)
+        if futs is None:
+            futs = {}
+            self._eng_pf_futs = futs
+        else:
+            futs.clear()
+        for L, hids in layer_hids:
+            ew = self.layers[L]["eng_ew"]
+            futs[L] = pool.submit(ew.__getitem__, hids)
+
+    def _engram_fetch_rows(self, d, hids, tag, L=None):
         """Fetch Engram embedding rows for `hids` (shape (...,24)) in lockstep on both ranks.
         In 2-machine mode only rank 0 reads the (sparse, replicated) FP8 weight table and ships
         the tiny rows to rank 1 over USB4: halves random-read syscalls/bytes and avoids the
         slower peer NVMe in the critical path. Bit-identical values on both ranks."""
         ew = d["eng_ew"]
+        pf_futs = getattr(self, "_eng_pf_futs", None)
+        fut = pf_futs.pop(L, None) if (pf_futs is not None and L is not None) else None
         if self.world == 1:
-            return ew[hids]
+            return fut.result() if fut is not None else ew[hids]
         if self.rank == 0:
-            rows = ew[hids]
+            rows = fut.result() if fut is not None else ew[hids]
             tx = memoryview(rows).cast("B")
             rx = self._eng_row_rx_buf(tx.nbytes)
             self.link.exchange_bytes(tx, rx, tag=tag)
@@ -739,6 +763,19 @@ class DeepSeekV41:
         self._pf_keys = set()
         self._pf_rereads = 0
         self._pf_hits = 0
+        self._pf_lens_keys = set()
+        self.pf_lens_submits = 0
+        self.pf_lens_used = 0
+        self.pf_lens_reaped = 0
+        self._evict_policy = os.environ.get("ATHENA_EVICT_POLICY", "unhit_decay")
+        self._evict_window = int(os.environ.get("ATHENA_EVICT_WINDOW", "128"))
+        self._evict_tau = float(os.environ.get("ATHENA_EVICT_TAU", "2048"))
+        self._evict_clock = 0
+        self._exp_last = {}
+        self._exp_preloaded = set()
+        self._unhit_queue = collections.OrderedDict()
+        self._step_touched = set()
+        self._prev_step_touched = set()
         self._trace_dir = os.environ.get("ATHENA_TRACE_DIR", "")
         self._trace_fh = None
         asym, asym_name = load_owners_asym(self.path, hp["n_layers"], hp["n_routed"])
@@ -1288,7 +1325,7 @@ class DeepSeekV41:
         avail = self.gpu.mem_free_bytes() if hasattr(self.gpu, "mem_free_bytes") else None
         if avail is not None:
             _, slot_sz = self._ensure_exp_layout()
-            safe_n = max(0, int((avail - self._min_free_bytes - (2 << 30)) // slot_sz))
+            safe_n = max(0, int((avail - self._min_free_bytes - (1 << 30)) // slot_sz))
             want = min(want, safe_n)
         my_keys = []
         for idx, flat in enumerate(order.tolist()):
@@ -1323,6 +1360,9 @@ class DeepSeekV41:
         for rank_i in range(len(my_keys) - 1, -1, -1):
             key, sl = my_keys[rank_i], slots[rank_i]
             self.exp_cache[key] = sl
+            self._exp_preloaded.add(key)
+            self._unhit_queue[key] = None
+            self._exp_last[key] = 0
             if rank_i < int(n_pre * 0.40):
                 self._exp_freq[key] = 12
             elif rank_i < int(n_pre * 0.70):
@@ -1337,33 +1377,77 @@ class DeepSeekV41:
             self._trace_write({"preload": [[int(L), int(e)] for L, e in my_keys], "max": int(self.max_cached_experts)})
         print(f"[rank {self.rank}] preloaded {len(my_keys)} hot experts ({gb:.1f} GiB at {gb/dt:.2f} GB/s)", file=sys.stderr, flush=True)
 
+    def _begin_decode_step_cache(self):
+        """Rotate Least-Stale current/previous step sets so experts used in the active or just-finished
+        decode step are protected from intra-pass eviction (SpecMD, arXiv:2602.03921)."""
+        self._prev_step_touched = self._step_touched
+        self._step_touched = set()
+
     def _evict_lfu_lru(self, pinned=None):
-        """Predict future reuse by LFU-LRU sampled replacement: evict the least-frequently-used expert
-        among the oldest 128 entries (ties broken by LRU order), without rotating/aging the whole cache."""
+        """Sampled cache victim selection (ATHENA_EVICT_POLICY):
+        unhit_decay (default): O(1) evict least-popular untouched preloaded keys first, then decayed LFU-LRU
+        with Least-Stale protection for current/previous step experts;
+        unhit: O(1) untouched preloaded keys first, then LFU-LRU;
+        unhit_lru: O(1) untouched preloaded keys first, then LRU;
+        decay: min (freq * exp(-age/tau), LRU); lfu_lru: min (freq, LRU); lru: pure LRU."""
         if self.world == 1:
             self.gpu.finish()
+        policy = self._evict_policy
+        # O(1) fast path: evict least-popular untouched preloaded expert before touching ANY active expert!
+        if policy in ("unhit_decay", "unhit", "unhit_lru") and self._unhit_queue:
+            victim = None
+            for uk in self._unhit_queue:
+                if pinned and uk in pinned:
+                    continue
+                victim = uk
+                break
+            if victim is not None:
+                self._unhit_queue.pop(victim, None)
+                self._exp_preloaded.discard(victim)
+                sl = self.exp_cache.pop(victim, None)
+                if sl is not None:
+                    self._exp_freq.pop(victim, None)
+                    self._exp_last.pop(victim, None)
+                    return sl
+        window = max(1, self._evict_window)
         best_k = None
         best_score = None
         idx = 0
+        cur_s = self._step_touched
+        prev_s = self._prev_step_touched
         for k, sl in self.exp_cache.items():
             if pinned and k in pinned:
                 continue
+            if policy in ("lru", "unhit_lru"):
+                best_k = k
+                break
             f = self._exp_freq.get(k, 1)
-            score = (f, idx)
+            stale = 1 if (k in cur_s or k in prev_s) else 0
+            if policy in ("decay", "unhit_decay"):
+                age = max(0, self._evict_clock - self._exp_last.get(k, 0))
+                score = (stale, f * math.exp(-age / max(self._evict_tau, 1.0)), idx)
+            else:
+                score = (stale, f, idx)
             if best_score is None or score < best_score:
                 best_score = score
                 best_k = k
             idx += 1
-            if idx >= 128:
+            if idx >= window:
                 break
         if best_k is not None:
             sl = self.exp_cache.pop(best_k)
             self._exp_freq.pop(best_k, None)
+            self._exp_last.pop(best_k, None)
+            self._exp_preloaded.discard(best_k)
+            self._unhit_queue.pop(best_k, None)
             return sl
         for k, sl in self.exp_cache.items():
             if pinned and k in pinned:
                 continue
             self._exp_freq.pop(k, None)
+            self._exp_last.pop(k, None)
+            self._exp_preloaded.discard(k)
+            self._unhit_queue.pop(k, None)
             self.exp_cache.pop(k)
             return sl
         return self._alloc_expert_slot()
@@ -1399,10 +1483,16 @@ class DeepSeekV41:
                 if key not in self.exp_cache:
                     self.exp_cache[key] = sl
                     self._exp_freq[key] = 1
+                    self._exp_last[key] = self._evict_clock
+                    self._exp_preloaded.discard(key)
+                    self._unhit_queue.pop(key, None)
                 else:
                     self._free_exp_slots.append(sl)
+                if key in self._pf_lens_keys:
+                    self.pf_lens_reaped += 1
             except Exception:
                 self._free_exp_slots.append(sl)
+                self._pf_lens_keys.discard(key)
 
     def _cache_is_full(self):
         if self._free_exp_slots:
@@ -1432,12 +1522,12 @@ class DeepSeekV41:
                     self._pf_tmp_slots.append((*views, *(v.ctypes.data for v in views)))
         return self._pf_tmp_slots
 
-    def _fetch_experts_parallel(self, L, eids, is_prefill=False, counts=None):
-        """Fetch local experts for layer L: hits & in-flight prefetches are instant, cold misses read in parallel.
-        When is_prefill=True and the decode cache is full, cold prefill misses stream into a reusable scratch ring
-        instead of evicting hot decode experts; the top `ATHENA_PREFILL_ADMIT` cold experts (ranked by how many
-        prompt tokens selected them) are instead admitted to the cache to predict reuse during decode/turns."""
+    def _fetch_experts_begin(self, L, eids, is_prefill=False, counts=None):
+        """Split-phase fetch: resolves hits immediately and starts async NVMe reads for cold misses
+        WITHOUT blocking, returning (slots, ready_flags, wait_state). When all eids are hits,
+        wait_state is None (0 overhead). Call _fetch_experts_wait(wait_state) before using miss slots."""
         out = [None] * len(eids)
+        ready = [True] * len(eids)
         misses = []
         pending = []
         pinned = {(L, eid) for eid in eids}
@@ -1454,19 +1544,45 @@ class DeepSeekV41:
                     if (L, eid) not in self.exp_cache and (L, eid) not in self._prefetch_futs]
             if counts is not None and len(counts) == len(eids):
                 cand.sort(key=lambda i: (-int(counts[i]), i))
-            admit_idx = cand[:budget]
+            # Distribute prefill admission fairly across remaining layers so early layers never starve layers 11..39.
+            rem_layers = max(1, self.hp["n_layers"] - int(L))
+            layer_budget = max(1, (budget + rem_layers - 1) // rem_layers)
+            admit_idx = cand[:layer_budget]
             admit_set = {eids[i] for i in admit_idx}
             self._pf_admit_left = budget - len(admit_idx)
         for i, eid in enumerate(eids):
             key = (L, eid)
+            self._evict_clock += 1
+            self._exp_last[key] = self._evict_clock
+            if not is_prefill:
+                self._step_touched.add(key)
             pf = self._prefetch_futs.pop(key, None)
             if pf is not None:
-                pending.append((i, key, pf))
+                sl, fut = pf
+                out[i] = sl
+                if fut.done():
+                    fut.result()
+                    self.exp_cache[key] = sl
+                    self.exp_cache.move_to_end(key)
+                    self.exp_hits += 1
+                    if key in self._pf_lens_keys:
+                        self._pf_lens_keys.discard(key)
+                        self.pf_lens_used += 1
+                    self._exp_preloaded.discard(key)
+                    self._unhit_queue.pop(key, None)
+                else:
+                    ready[i] = False
+                    pending.append((i, key, (sl, fut)))
                 continue
             slot = self.exp_cache.get(key)
             if slot is not None:
                 if key in self._pf_keys:
                     self._pf_hits += 1
+                if key in self._pf_lens_keys:
+                    self._pf_lens_keys.discard(key)
+                    self.pf_lens_used += 1
+                self._exp_preloaded.discard(key)
+                self._unhit_queue.pop(key, None)
                 if not is_prefill:
                     self.exp_cache.move_to_end(key)
                     self._exp_freq[key] = min(self._exp_freq.get(key, 1) + 1, 64)
@@ -1483,6 +1599,7 @@ class DeepSeekV41:
                         self._pf_rereads += 1
                 else:
                     self._read_unique.add(key)
+                ready[i] = False
                 if is_prefill and eid not in admit_set and self._cache_is_full():
                     if pf_tmp is None:
                         pf_tmp = self._get_pf_tmp_slots(32)
@@ -1498,18 +1615,36 @@ class DeepSeekV41:
                 self._exp_freq[key] = min(64, 1 + cnt) if cnt > 0 else 1
                 out[i] = slot
                 misses.append((eid, slot))
-        if len(misses) == 1:
-            self._fill_expert_slot(L, misses[0][0], misses[0][1])
-        elif len(misses) > 1:
-            futs = [self.io_pool.submit(self._fill_expert_slot, L, eid, sl) for eid, sl in misses]
-            for f in futs:
-                f.result()
-        for i, key, (sl, fut) in pending:
+        if not misses and not pending:
+            return out, ready, None
+        miss_futs = [self.io_pool.submit(self._fill_expert_slot, L, eid, sl) for eid, sl in misses]
+        return out, ready, (miss_futs, pending)
+
+    def _fetch_experts_wait(self, wait_state):
+        if wait_state is None:
+            return
+        miss_futs, pending = wait_state
+        for f in miss_futs:
+            f.result()
+        for _i, key, (sl, fut) in pending:
             fut.result()
             self.exp_cache[key] = sl
             self.exp_cache.move_to_end(key)
             self.exp_hits += 1
-            out[i] = sl
+            if key in self._pf_lens_keys:
+                self._pf_lens_keys.discard(key)
+                self.pf_lens_used += 1
+            self._exp_preloaded.discard(key)
+            self._unhit_queue.pop(key, None)
+
+    def _fetch_experts_parallel(self, L, eids, is_prefill=False, counts=None):
+        """Fetch local experts for layer L: hits & in-flight prefetches are instant, cold misses read in parallel.
+        When is_prefill=True and the decode cache is full, cold prefill misses stream into a reusable scratch ring
+        instead of evicting hot decode experts; the top `ATHENA_PREFILL_ADMIT` cold experts (ranked by how many
+        prompt tokens selected them) are instead admitted to the cache to predict reuse during decode/turns."""
+        out, _ready, wait_state = self._fetch_experts_begin(L, eids, is_prefill=is_prefill, counts=counts)
+        if wait_state is not None:
+            self._fetch_experts_wait(wait_state)
         return out
 
     def _maybe_prefetch_next(self, L):
@@ -1783,7 +1918,11 @@ class DeepSeekV41:
         lim_bits = _fbits(hp["swiglu_limit"])
         attn_scale = _fbits(hd ** -0.5)
 
+        self._begin_decode_step_cache()
         eng_hashes = self.engram_hasher.step(token_id)
+        if not hasattr(self, "_eng_layers"):
+            self._eng_layers = [Li for Li, di in enumerate(self.layers) if di["has_engram"]]
+        self._engram_prefetch_start([(eL, eng_hashes[self.layers[eL]["eng_idx"]]) for eL in self._eng_layers])
 
         # Embed token -> s_h0 [4, 5120] and s_pre0 = [1, 0, 0, 0]
         emb = _bf16_to_f32(self.embed_u16[token_id])
@@ -1810,7 +1949,7 @@ class DeepSeekV41:
             # 1. Engram (layers 1 & 14)
             if d["has_engram"]:
                 hids = eng_hashes[d["eng_idx"]]
-                ew_rows = self._engram_fetch_rows(d, hids, tag=8500 + L)
+                ew_rows = self._engram_fetch_rows(d, hids, tag=8500 + L, L=L)
                 deq = E4M3[ew_rows].reshape(24, 8, 32) * EXP2_E8M0[d["eng_es"][hids]][:, :, None]
                 self.s_eng_in[:] = deq.reshape(-1)
                 if self.world > 1:
@@ -2182,11 +2321,40 @@ class DeepSeekV41:
             self.gpu.finish()
             cnts = self._tf_cnt[:K]
         for i in range(K):
-            if use_gpu and int(np.max(cnts[i])) <= 64 and int(np.sum(cnts[i])) > 0:
+            ok = use_gpu and int(np.max(cnts[i])) <= 64 and int(np.sum(cnts[i])) > 0
+            row_v = self._tf_val[i] if use_gpu else None
+            row_id = self._tf_id[i] if use_gpu else None
+            row_c = cnts[i] if use_gpu else None
+            # If any wave overflowed 64 hits at wide delta, retry narrower thresholds on GPU (~15 us)
+            # instead of falling back to 64k-element CPU argpartition (~2-5 ms).
+            # Mathematically exact whenever no wave overflows AND total hits >= k_cap (every excluded
+            # logit is strictly below threshold <= min(top k_cap)).
+            if use_gpu and not ok and not pen_set and int(np.max(cnts[i])) > 64:
+                lg_row = logits_k if (K == 1 and logits_k.ndim == 1) else logits_k[i]
+                lo_d, hi_d = 0.0, float(delta)
+                for _step in range(4):
+                    d_try = 0.5 * (lo_d + hi_d)
+                    self.gpu.launch(
+                        "k_top_filter_batch", (1, 1, 1), (256, 1, 1),
+                        [lg_row, self._tf_val[0], self._tf_id[0], self._tf_cnt[0], self.local_vocab, _fbits(d_try)],
+                    )
+                    self.gpu.finish()
+                    rc = self._tf_cnt[0]
+                    mx_c = int(np.max(rc))
+                    tot_c = int(np.sum(rc))
+                    if mx_c <= 64 and tot_c >= k_cap:
+                        row_v = self._tf_val[0]; row_id = self._tf_id[0]; row_c = rc
+                        ok = True
+                        break
+                    if mx_c > 64:
+                        hi_d = d_try
+                    else:
+                        lo_d = d_try
+            if ok:
+                self._topk_gpu_cnt = getattr(self, "_topk_gpu_cnt", 0) + 1
                 vals_l = []; ids_l = []
-                row_v = self._tf_val[i]; row_id = self._tf_id[i]
                 for w in range(8):
-                    c = int(cnts[i, w])
+                    c = int(row_c[w])
                     if c > 0:
                         b = w * 64
                         vals_l.append(row_v[b:b + c])
@@ -2204,6 +2372,7 @@ class DeepSeekV41:
                 tx[i, :k] = vv; tx[i, k:k_cap] = -1e30
                 tx[i, k_cap:k_cap + k] = (ii + v0).astype(np.float64); tx[i, k_cap + k:] = 0.0
             else:
+                self._topk_fb_cnt = getattr(self, "_topk_fb_cnt", 0) + 1
                 lg = logits_k if (K == 1 and logits_k.ndim == 1) else logits_k[i]
                 if pen_set:
                     lg = np.array(lg, dtype=np.float32, copy=True)

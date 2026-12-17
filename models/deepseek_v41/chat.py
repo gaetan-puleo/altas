@@ -339,8 +339,8 @@ def parse_tool_calls(text):
                 "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
             })
         return ""
-    clean = _CALLS_RE.sub(_extract, text).strip()
-    return clean, calls
+    clean = _CALLS_RE.sub(_extract, text)
+    return (clean.strip() if calls else clean), calls
 
 
 def parse_assistant_output(raw_text, is_thinking=True):

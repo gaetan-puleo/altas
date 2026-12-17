@@ -1059,9 +1059,14 @@ class SpecPilot:
 
     def __init__(self, max_k=5):
         self.max_k = max_k
-        self.t_step = 36.5
-        self.t_draft = 6.6
-        self.t_ver = {2: 54.1, 3: 69.3, 4: 78.2, 5: 87.2, 6: 95.1}
+        # Clean warm (0-miss) timings + shared cold-miss overhead per distinct-expert scale unit.
+        # Keeps predicted step costs monotonic in K and immune to single-step SSD outlier spikes.
+        self._warm_step = 48.0
+        self._warm_ver = {2: 60.0, 3: 70.0, 4: 80.0, 5: 90.0, 6: 100.0}
+        self._cold_extra = 0.0
+        self.t_step = self._warm_step
+        self.t_draft = 7.0
+        self.t_ver = dict(self._warm_ver)
         # Beta-smoothed acceptance counts: [pos][bucket] -> [hits, trials]
         # Buckets: 0 (<0.40), 1 (0.40..0.65), 2 (0.65..0.85), 3 (>=0.85)
         priors = [
@@ -1074,6 +1079,27 @@ class SpecPilot:
         self.stats = [[list(x) for x in row] for row in priors]
         self.skip_left = 0
         self.bad_streak = 0
+
+    @staticmethod
+    def _miss_scale(K):
+        # Distinct MoE experts grow sublinearly across K consecutive tokens (~1 + 0.55*(K-1)).
+        return 1.0 + 0.55 * max(0, K - 1)
+
+    def _sync_effective(self):
+        # Enforce physical warm slope (5..14 ms per extra verified row) so peer-only SSD misses
+        # on rank 1 can never create an unphysical cliff between K and K+1.
+        prev = self._warm_step
+        for K in sorted(self._warm_ver):
+            lo = prev + 5.0
+            hi = prev + 14.0
+            if self._warm_ver[K] < lo:
+                self._warm_ver[K] = lo
+            elif self._warm_ver[K] > hi:
+                self._warm_ver[K] = hi
+            prev = self._warm_ver[K]
+        self.t_step = self._warm_step + self._cold_extra * self._miss_scale(1)
+        for K in self._warm_ver:
+            self.t_ver[K] = self._warm_ver[K] + self._cold_extra * self._miss_scale(K)
 
     @staticmethod
     def _bucket(c):
@@ -1112,18 +1138,31 @@ class SpecPilot:
         return best_k
 
     def observe_step(self, ms, had_miss=False):
-        # Track real step latency (including SSD cold-miss stalls) with a gentler EMA on miss,
-        # so K selection stays optimal instead of using stale warm-only timings.
-        a = 0.15 if not had_miss else 0.08
-        self.t_step = (1.0 - a) * self.t_step + a * ms
+        if not had_miss and ms <= self._warm_step * 1.25:
+            a = 0.15 if ms < self._warm_step else 0.04
+            self._warm_step = (1.0 - a) * self._warm_step + a * ms
+            self._cold_extra *= 0.88
+        else:
+            extra = min(80.0, max(0.0, ms - self._warm_step) / self._miss_scale(1))
+            self._cold_extra = 0.88 * self._cold_extra + 0.12 * extra
+        self._sync_effective()
 
     def observe_draft(self, ms):
-        self.t_draft = 0.85 * self.t_draft + 0.15 * ms
+        ms_c = min(ms, max(self.t_draft * 2.5, 25.0))
+        self.t_draft = 0.85 * self.t_draft + 0.15 * ms_c
 
     def observe_verify(self, K, ms, confs, acc, had_miss=False):
-        if K in self.t_ver:
-            a = 0.15 if not had_miss else 0.08
-            self.t_ver[K] = (1.0 - a) * self.t_ver[K] + a * ms
+        if K in self._warm_ver:
+            # Asymmetric lower-envelope update: peer-only rank-1 cold misses appear as high ms
+            # even when rank 0 had_miss=False, so treat ms > 1.22 * warm as cold-miss overhead!
+            if not had_miss and ms <= self._warm_ver[K] * 1.22:
+                a = 0.15 if ms < self._warm_ver[K] else 0.04
+                self._warm_ver[K] = (1.0 - a) * self._warm_ver[K] + a * ms
+                self._cold_extra *= 0.88
+            else:
+                extra = min(80.0, max(0.0, ms - self._warm_ver[K]) / self._miss_scale(K))
+                self._cold_extra = 0.88 * self._cold_extra + 0.12 * extra
+            self._sync_effective()
         for i in range(min(len(confs), K - 1)):
             b = self._bucket(confs[i])
             self.stats[i][b][1] += 1.0

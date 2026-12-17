@@ -221,6 +221,45 @@ Aucun effet sur le routage/outputs : la sonde lit seulement les tenseurs et comp
 - Le service a ensuite été remis avec `ATHENA_PRED_PROBE` retiré, relancé proprement, `/health` OK (`rereads=0`).
 - Le code de la sonde reste dans le repo (off par défaut) pour collecter d'autres régimes (préfill, multi-slot, etc. — actuellement seule la voie `VerifyRunner` est instrumentée).
 
+### 3.5 Campagne de tests live et optimisations validées (17 déc. 2026)
+
+#### 3.5.1 Plafond matériel mesuré (2 × Strix Halo, lossless)
+- Poids denses par rang (40 couches) : `3,961 GB` + LM head BF16 : `0,662 GB` = **`4,623 GB` partagés** ; 1 expert routé MXFP4 = `18,80 MB`.
+- Plancher DRAM (`÷ 242 GB/s` mesuré sur la machine du projet halo) : `K=1` = `6,879 GB` → `28,4 ms` (35,2 tok/s max) ; `K=4` (~15 exp/L) = `10,26 GB` → `42,4 ms` (plafond réaliste warm ~50–60 tok/s) ; `K=6` (~19 exp/L) = `11,84 GB` → `48,9 ms` (~60–70 tok/s).
+- NVMe `O_DIRECT` 18 MB aléatoire mesuré sur ce cluster : `leader` (`YMTC PC41Q-2TB-B`) = **`3,76 ms` (`4,71 GB/s`)** à QD=1 (QD=2/4/8 plus lents : `4,09–4,33 ms`) ; `peer` (`KINGSTON OM8TAP42048K1-A00`) = **`4,66 ms` (`3,79 GB/s`)** à QD=1 (QD=2/4/8 : `5,10–5,27 ms`). Total NVMe cumulé = `8,50 GB/s`.
+
+#### 3.5.2 Tests réfutants sur la prédiction froide (paradoxe du taux de base à 99,5 % de hit RAM)
+Mesures live (`ATHENA_PRED_PROBE=1`, `temp=1.0`, `top_p=1.0`) sur les experts **froids propres au rang uniquement (`not in exp_cache`)** :
+
+| Méthode testée | Précision froide | Rappel froid | Verdict |
+|---|---:|---:|---|
+| Router-lens `d=1` (`c@1` / `c@6`) | 17 % / 14 % | 8 % / 37 % | **Rejeté par défaut** (83–86 % de lectures NVMe gaspillées, recouvrement ≤1,1 ms) |
+| Router-lens `d=1` votes ≥2 (`cv2`) | 45 % (`9/20`) | 5 % | Insuffisant (trop peu de couverture) |
+| Router-lens `d=2 / 3 / 4` (`c@1`) | 8 % / 7 % / 3 % | 6 % / 5 % / 3 % | **Rejeté** (92–97 % de lectures gaspillées) |
+| FATE seuil confiance `w >= 0.30` sur `L28+` | **100 %** (`3/3`) | 6 % (1,3 % global) | Précis mais couverture trop faible pour payer le surcoût GPU |
+| SP-MoE (`dspark.x → gate_w[35..39]`) | **0 %** (`1/1141`) | 0–14 % | **Rejeté** (hidden state DSpark non aligné en zero-shot sur les gates cibles) |
+
+#### 3.5.3 Optimisations lossless validées et déployées
+1. **Transport `--transport usb4`** (2 rails `tbrelay` actifs) : `K=2 BOTH_WARM net` **`14,3 → 8,5 ms`** (`−5,8 ms/step`), `K=4 ANY_COLD` `−17,1 ms`.
+2. **Prefetch Engram déterministe** (`model.py` + `verify.py`, couches 1 & 14 lancées avant la couche 0, bit-exact) : `engram` **`4,7–9,1 ms → 1,8–3,6 ms`** (`−55 %`).
+3. **Indexer batché K-tokens + fast-path `comp_len <= 512`** (`verify.py`, 1 `g.finish()`/couche indexer au lieu de `K`) : `comp_idx` à `pos > 512` **`4,5–9,4 ms → 2,4–4,0 ms`** (`−55 %`).
+4. **Hit-First Split-Launch MoE** (`model.py` + `verify.py`, 100 % bit-exact) : lance immédiatement les experts hits sur GPU pendant la lecture NVMe des misses de la même couche (0 mauvaise prédiction).
+5. **Éviction `O(1)` `unhit_decay` + Least-Stale + `--preload-gb 104` + admission prefill équitable sur 40 couches** (`model.py`) : évince d'abord en `O(1)` les experts préchargés jamais touchés du moins populaire au plus populaire, puis LFU à décroissance exponentielle avec protection de la passe courante/précédente.
+6. **`SpecPilot` monotone protégé des misses rank 1 + recherche binaire GPU `_gpu_pack_topk_rows`** (`dspark.py`, `model.py`, `batch.py`) : fallbacks `K=1` **`29 % → 3–8 %`**, fallbacks CPU top-k **`20 % → 1,5 %`**.
+7. **Fix `parse_tool_calls` `.strip()`** (`chat.py`) : évite de casser le `RadixPrefixCache` sur les réponses sans tool calls.
+
+#### 3.5.4 Benchmark 12 tours × 256 tokens (`temp=1.0, top_p=1.0`, conversations distinctes)
+
+| Métrique | Contrôle bio (`tcp`, `lfu_lru`, `preload=96`) | **Stack optimisé météo (`usb4`, `unhit_decay`, `preload=104`, tout actif)** | Écart |
+|---|---:|---:|---:|
+| **Decode global tok/s** | 18,54 (moy. 18,61) | **20,78** (moy. **20,94**, pics **23,02**) | **+12,1 %** |
+| **Prefill total (12 tours)** | 14,50 s | **10,58 s** | **−27,0 %** |
+| **Temps total (prefill+decode)** | 180,2 s (17,05 global) | **158,4 s (19,39 global)** | **+13,7 %** |
+| **Misses rang 0** | 2 125 | **1 788** | **−15,9 %** |
+| **Rereads experts (12 tours)** | 33 | **9** (0 de T1 à T10) | **−72,7 %** |
+| **Lectures NVMe cumulées** | 74,60 GB | **71,21 GB** | **−3,39 GB** |
+| **`MemAvailable` fin de run** | 5,6 / 7,0 Go | **5,3 / 5,7 Go** (0 croissance swap) | Stable |
+
 ---
 
 ## 4. Papiers DeepSeek-V4 / V4.1 / CED / Engram / DSpark

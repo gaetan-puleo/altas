@@ -2323,15 +2323,19 @@ class DS41ServeAdapter:
             return [nxt], pred
 
         seq = [nxt] + drafts; K = len(seq)
+        s_samp0 = 0.0; samp_ms = 0.0
         if full_lg:
             if m.world > 1:
                 m.send_step_multi_full(seq, presence_penalty=req.presence_penalty, seen_tokens=req.seen_set)
             lg_k = vf.verify(seq, full_logits=True)
-            ver_ms = (time.perf_counter() - s1) * 1e3
+            s_samp0 = time.perf_counter()
             acc, nxt_pred = m.verify_sample_speculative(
                 lg_k, drafts, temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
                 presence_penalty=req.presence_penalty, seen_tokens=req.seen_set, rng=rng, q_dists=q_dists,
             )
+            s_samp1 = time.perf_counter()
+            samp_ms = (s_samp1 - s_samp0) * 1e3
+            ver_ms = (s_samp1 - s1) * 1e3
         else:
             if m.world > 1: m.link.send_cmd(CMD_STEP_MULTI, f"<{K}i", *seq)
             preds = vf.verify(seq)
@@ -2363,6 +2367,11 @@ class DS41ServeAdapter:
         if K < 8:
             st[K][0] += 1
             st[K][1] += len(em_kv)
+        if os.environ.get("ATHENA_PROFILE") == "1":
+            pf = os.environ.get("ATHENA_PROFILE_FILE")
+            if pf:
+                with open(f"{pf}.step", "a") as fh:
+                    fh.write(f"K={K} acc={acc} ver={ver_ms:.1f} samp={samp_ms:.2f} draft={pilot.t_draft:.2f} gpu_tk={getattr(m,'_topk_gpu_cnt',0)} fb_tk={getattr(m,'_topk_fb_cnt',0)}\n")
         return em_kv, nxt_pred
 
     def step_batch(self, slot_ids, token_ids, reqs):
