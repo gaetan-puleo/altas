@@ -19,6 +19,12 @@ from athena_dist import Link, PeerProcess, detect_second_cable, CMD_QUIT, DEFAUL
 from athena_serve import ContinuousScheduler, ConversationRequest
 
 
+class _AthenaHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 256
+
+
 def load_model_module(name):
     path = os.path.join(MODELS_DIR, name, "model.py")
     if not os.path.isfile(path):
@@ -376,8 +382,7 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
             def log_message(self, fmt, *args):
                 print(f"[serve] {self.address_string()} {fmt % args}", file=sys.stderr, flush=True)
 
-        srv = ThreadingHTTPServer((host, port), Handler)
-        srv.daemon_threads = True
+        srv = _AthenaHTTPServer((host, port), Handler)
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
         print(
             f"athena serve: {model_name} ({model.world}x Strix Halo, max_batch={max_batch}, sessions={max_sessions}, dspark={dspark}) "

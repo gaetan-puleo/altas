@@ -1122,13 +1122,21 @@ class DSparkDrafter:
             g.launch("k_copy_slot_multi", (2, N_acc, 1), (256, 1, 1), [self.b_kv1n, self.b_kv0_p[s_idx], self.b_pos, win - 1, hd]); g.barrier()
         g.finish()
 
-    def draft_batch(self, slots, last_tokens, draft_k=4, pmin=0.25, pcum=0.18):
+    def draft_batch(self, slots, last_tokens, draft_k=4, pmin=0.25, pcum=0.18,
+                    temps=None, top_ps=None, top_ks=None, rngs=None):
         """TRUE 1-PASS Batched DSpark for B = 2..16 simultaneous conversations (~5-12 ms total instead of B * 6 ms!).
-        Reads all 3 DSpark layers + draft head ONCE for all B conversations, with per-slot confidence gating."""
+        Reads all 3 DSpark layers + draft head ONCE for all B conversations, with per-slot confidence gating.
+        When temps is provided (non-greedy T>0), samples exact q(x) proposals via f32/i32 exchange_raw and returns (drafts, q_dists)."""
         B_s = len(slots)
+        do_samp = (temps is not None)
         if B_s == 1:
             sl0 = slots[0]
             for s_i, blk in enumerate(self.blocks): blk["win_kv"][:] = sl0.ds_win_kv[s_i]
+            if do_samp:
+                d0, _c0, q0 = self.draft(last_tokens[0], sl0.pos - 1, pmin=0.0 if pcum > 0.0 else pmin, max_k=draft_k, pcum=pcum,
+                                         return_confs=True, return_q=True, temperature=float(temps[0]),
+                                         top_p=float(top_ps[0]), top_k=int(top_ks[0]), rng=(rngs[0] if rngs else None))
+                return [d0], [q0]
             return [self.draft(last_tokens[0], sl0.pos - 1, pmin=0.0 if pcum > 0.0 else pmin, max_k=draft_k, pcum=pcum)]
         self._ensure_batch()
         m, g, hp = self.m, self.g, self.m.hp
@@ -1301,27 +1309,33 @@ class DSparkDrafter:
         c0 = 1.0 / (1.0 + np.exp(-np.clip(c0_l, -30.0, 30.0)))
         eligible = [b for b in range(B_s) if slots[b].pos >= 1 and (pmin_head <= 0.0 or float(c0[b]) >= pmin_head)]
         if not eligible:
-            return [[] for _ in range(B_s)]
+            empty_d = [[] for _ in range(B_s)]
+            return (empty_d, [[] for _ in range(B_s)]) if do_samp else empty_d
 
         g.graph_launch(gr_head); g.barrier()
 
         drafts = [[] for _ in range(B_s)]
+        q_dists = [[] for _ in range(B_s)] if do_samp else None
         prev_tok = list(last_tokens)
         cum_p = [1.0] * B_s
         active = list(eligible)
+        k_cap = self._ds_kcap
         for bi in range(min(BLK, draft_k)):
             next_active = []
             mk_rows = []
             r_idxs = []
+            confs_bi = {}
             for b in active:
                 mk_e = mk0_all[b] if bi == 0 else (self.mk_embed_u16[prev_tok[b]].astype(np.uint32) << 16).view(np.float32)
                 conf = float(c0[b]) if bi == 0 else (1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, float(np.dot(self.conf_proj[:dim], self.b_x[b * BLK + bi]) + np.dot(self.conf_proj[dim:], mk_e)))))))
-                cum_p[b] *= conf
-                if pcum > 0.0:
-                    if cum_p[b] < pcum: continue
-                else:
-                    th = pmin_head if bi == 0 else pmin
-                    if th > 0.0 and conf < th: continue
+                confs_bi[b] = conf
+                if not do_samp:
+                    cum_p[b] *= conf
+                    if pcum > 0.0:
+                        if cum_p[b] < pcum: continue
+                    else:
+                        th = pmin_head if bi == 0 else pmin
+                        if th > 0.0 and conf < th: continue
                 next_active.append(b)
                 mk_rows.append(mk_e)
                 r_idxs.append(b * BLK + bi)
@@ -1332,13 +1346,79 @@ class DSparkDrafter:
             self.b_mk_ridx[:na] = r_idxs
             g.launch("k_mk_i4_add_batch", ((m.local_vocab + 3) // 4, na, 1), (128, 1, 1),
                      [self.mk_i4, self.mk_sc4, self.b_mk_e, self.b_logits, self.b_mk_ridx, m.local_vocab]); g.barrier()
-            preds = m.greedy_tokens_batch(self.b_logits, N)
-            for b in next_active:
-                nxt = preds[b * BLK + bi]
-                drafts[b].append(nxt)
-                prev_tok[b] = nxt
-            active = next_active
-        return drafts
+            if not do_samp:
+                preds = m.greedy_tokens_batch(self.b_logits, N)
+                for b in next_active:
+                    nxt = preds[b * BLK + bi]
+                    drafts[b].append(nxt)
+                    prev_tok[b] = nxt
+                active = next_active
+            else:
+                g.finish()
+                max_t = max(float(temps[b]) for b in next_active)
+                delta_q = 6.5 * max(1.0, max_t)
+                tx_all = np.empty((na, 2 * k_cap), dtype=np.float32)
+                for j_a, b in enumerate(next_active):
+                    m._gpu_pack_topk_row_f32(self.b_logits[b * BLK + bi], tx_all[j_a], k_cap=k_cap, delta=delta_q)
+                if W > 1:
+                    rx_all = np.empty_like(tx_all)
+                    m.link.exchange_raw(memoryview(tx_all).cast("B"), memoryview(rx_all).cast("B"))
+                else:
+                    rx_all = None
+                dec_tx = np.full(na, -1, dtype=np.int32)
+                if R == 0:
+                    for j_a, b in enumerate(next_active):
+                        tv = tx_all[j_a, :k_cap]; ti_ = tx_all[j_a, k_cap:].view(np.int32)
+                        if rx_all is not None:
+                            rv = rx_all[j_a, :k_cap]; ri_ = rx_all[j_a, k_cap:].view(np.int32)
+                            vals = np.concatenate([tv, rv]).astype(np.float64)
+                            gids = np.concatenate([ti_, ri_]).astype(np.int64)
+                        else:
+                            vals = tv.astype(np.float64); gids = ti_.astype(np.int64)
+                        order = np.lexsort((gids, -vals))
+                        vals = vals[order]; gids = gids[order]
+                        tk_b = int(top_ks[b]); tp_b = float(top_ps[b]); tm_b = float(temps[b])
+                        if tk_b > 0:
+                            vals = vals[:tk_b]; gids = gids[:tk_b]
+                        valid = vals > -1e29
+                        if np.any(valid):
+                            vals = vals[valid]; gids = gids[valid]
+                        if tm_b <= 0.0:
+                            nxt = int(gids[0]); q_gids = gids[:1]; q_p = np.array([1.0], dtype=np.float64); q_tok = 1.0
+                        else:
+                            p = np.exp((vals - vals[0]) / max(tm_b, 1e-5))
+                            p /= np.sum(p)
+                            if 0.0 < tp_b < 1.0:
+                                cdf = np.cumsum(p)
+                                cut = min(int(np.searchsorted(cdf, tp_b)) + 1, len(p))
+                                p = p[:cut]; gids = gids[:cut]; p /= np.sum(p)
+                            rng_b = rngs[b] if (rngs is not None and b < len(rngs) and rngs[b] is not None) else np.random
+                            ci = int(rng_b.choice(len(gids), p=p))
+                            nxt = int(gids[ci]); q_gids = gids; q_p = p; q_tok = float(p[ci])
+                        eff_c = math.sqrt(max(0.0, confs_bi[b] * q_tok))
+                        if pcum > 0.0 and cum_p[b] * eff_c < pcum:
+                            dec_tx[j_a] = -1
+                        else:
+                            cum_p[b] *= eff_c
+                            dec_tx[j_a] = nxt
+                            q_dists[b].append((q_gids, q_p))
+                if W > 1:
+                    dec_rx = np.empty_like(dec_tx)
+                    m.link.exchange_raw(memoryview(dec_tx).cast("B"), memoryview(dec_rx).cast("B"))
+                    dec = dec_tx if R == 0 else dec_rx
+                else:
+                    dec = dec_tx
+                kept_active = []
+                for j_a, b in enumerate(next_active):
+                    nxt = int(dec[j_a])
+                    if nxt >= 0:
+                        drafts[b].append(nxt)
+                        prev_tok[b] = nxt
+                        kept_active.append(b)
+                active = kept_active
+                if not active:
+                    break
+        return (drafts, q_dists) if do_samp else drafts
 
 
 class SpecPilot:

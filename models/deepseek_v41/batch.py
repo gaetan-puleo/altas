@@ -7,13 +7,62 @@ Implements the model-agnostic `athena_serve` adapter contract for DeepSeek-V4.1-
                         k_sparse_attn_2kv_multi, k_head_i6_s1_t{B}, k_argmax_batch)!
   - DS41ServeAdapter  : plugs into athena_serve.ContinuousScheduler + RadixPrefixCache (B=1 -> DSpark, B>=2 -> BatchDecodeRunner).
 """
-import copy, os, struct, sys, time
+import copy, ctypes, os, struct, sys, time
 import numpy as np
 from athena_kfd import MEM_CACHED
 from engram import EngramHasher
 from chat import format_chat, parse_assistant_output, StreamSplitter
 from ssd_opt import (SlotLookup, DraftGate,
                      LOOKUP_ENABLED, LOOKUP_MAX_K, VERIFY_ROWS)
+try:
+    from verify import _C_MOE_FAST, _C_ENG_DEQ, _C_ENG_UNPACK, _flib as _FAST_LIB
+except Exception:
+    _C_MOE_FAST = _C_ENG_DEQ = _C_ENG_UNPACK = _FAST_LIB = None
+
+
+class _MdPackBufs(ctypes.Structure):
+    _fields_ = [
+        ("me_w", ctypes.c_void_p), ("me_s", ctypes.c_void_p), ("me_x", ctypes.c_void_p), ("me_y", ctypes.c_void_p),
+        ("me_w2", ctypes.c_void_p), ("me_s2", ctypes.c_void_p), ("me_x2", ctypes.c_void_p), ("me_y2", ctypes.c_void_p),
+        ("wm_a", ctypes.c_void_p), ("wm_w", ctypes.c_void_p), ("wm_s", ctypes.c_void_p), ("wm_c", ctypes.c_void_p),
+        ("wm_m", ctypes.c_void_p),
+        ("wm_a2", ctypes.c_void_p), ("wm_w2", ctypes.c_void_p), ("wm_s2", ctypes.c_void_p), ("wm_c2", ctypes.c_void_p),
+        ("wm_m2", ctypes.c_void_p),
+        ("p8_w", ctypes.c_void_p), ("p8_s", ctypes.c_void_p), ("p8_x", ctypes.c_void_p), ("p8_y", ctypes.c_void_p),
+        ("p8_t", ctypes.c_void_p),
+        ("p8_w2", ctypes.c_void_p), ("p8_s2", ctypes.c_void_p), ("p8_x2", ctypes.c_void_p), ("p8_y2", ctypes.c_void_p),
+        ("p8_t2", ctypes.c_void_p),
+        ("va_xn", ctypes.c_uint64), ("va_ex_bf", ctypes.c_uint64), ("va_eh1", ctypes.c_uint64), ("va_eh3", ctypes.c_uint64),
+        ("va_eha", ctypes.c_uint64), ("va_eha_bf", ctypes.c_uint64), ("va_eo", ctypes.c_uint64),
+    ]
+
+
+_C_MD_PREP = None
+_C_MD_PACK = None
+if _FAST_LIB is not None:
+    try:
+        _mp_fn = _FAST_LIB.c_medium_moe_prep
+        _mp_fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        _mp_fn.restype = ctypes.c_int32
+        _C_MD_PREP = _mp_fn
+        _mw_fn = _FAST_LIB.c_medium_moe_pack_wave
+        _mw_fn.argtypes = [
+            ctypes.POINTER(_MdPackBufs),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        _mw_fn.restype = None
+        _C_MD_PACK = _mw_fn
+    except AttributeError:
+        _C_MD_PREP = _C_MD_PACK = None
 
 
 def _fbits(x):
@@ -306,6 +355,10 @@ class BatchDecodeRunner:
         self.md_eng_es = g.alloc((M, 192), np.uint8, MEM_CACHED)
         self.md_eng_kv = g.alloc((M, (hc + 1) * dim), np.float32, MEM_CACHED)
         self.md_eng_full = g.alloc((M, (hc + 1) * dim), np.float32, MEM_CACHED)
+        self.md_eng_tx = g.alloc((M, m.eng_ex_n), np.uint16, MEM_CACHED)
+        self.md_eng_rx = g.alloc((M, m.eng_ex_n), np.uint16, MEM_CACHED)
+        self._md_eng_tx_mv = memoryview(self.md_eng_tx).cast("B")
+        self._md_eng_rx_mv = memoryview(self.md_eng_rx).cast("B")
         self.md_eng_qk = {}
         for L_i, d_i in enumerate(m.layers):
             if d_i["has_engram"]:
@@ -319,6 +372,11 @@ class BatchDecodeRunner:
         # Batched compressor scratch for N >= 7 (1 WMMA BF16 GEMM instead of N serial GEMVs!)
         self.md_ckv = g.alloc((128, hd), np.float32, MEM_CACHED)
         self.md_csc = g.alloc((128, hd), np.float32, MEM_CACHED)
+        self.md_clat_in = g.alloc((M, hd), np.float32, MEM_CACHED)
+        self.md_clat = g.alloc((M, hd), np.float32, MEM_CACHED)
+        self.md_ik = g.alloc((M, hp["index_head_dim"]), np.float32, MEM_CACHED)
+        self.md_ikn = g.alloc((M, hp["index_head_dim"]), np.float32, MEM_CACHED)
+        self.md_odd_pos = g.alloc(M, np.uint32, MEM_CACHED)
         # MoE scratch for up to 64 * 6 = 384 slots
         MS = M * n_act
         self.md_gidx = g.alloc(MS, np.uint32, MEM_CACHED)
@@ -360,6 +418,29 @@ class BatchDecodeRunner:
         self.md_wm_s2 = g.alloc(MS, np.uint64, MEM_CACHED)
         self.md_wm_c2 = g.alloc(MS, np.uint64, MEM_CACHED)
         self.md_wm_m2 = g.alloc(MS, np.uint32, MEM_CACHED)
+        # C fastpath scratch for c_medium_moe_prep / c_medium_moe_pack_wave (zero per-layer alloc!)
+        self._c_md_ue = np.empty(384, dtype=np.int32)
+        self._c_md_st = np.empty(384, dtype=np.int32)
+        self._c_md_ct = np.empty(384, dtype=np.int32)
+        self._c_md_meta = np.empty(3, dtype=np.int32)
+        self._c_md_sptr = np.empty((384, 6), dtype=np.uint64)
+        self._c_md_rdy = np.empty(384, dtype=np.uint8)
+        self._c_md_res = np.empty(6, dtype=np.uint32)
+        self._c_md_rgs = np.empty((3, 7), dtype=np.uint32)
+        self._c_md_bufs = _MdPackBufs(
+            self.md_me_w.ctypes.data, self.md_me_s.ctypes.data, self.md_me_x.ctypes.data, self.md_me_y.ctypes.data,
+            self.md_me_w2.ctypes.data, self.md_me_s2.ctypes.data, self.md_me_x2.ctypes.data, self.md_me_y2.ctypes.data,
+            self.md_wm_a.ctypes.data, self.md_wm_w.ctypes.data, self.md_wm_s.ctypes.data, self.md_wm_c.ctypes.data,
+            self.md_wm_m.ctypes.data,
+            self.md_wm_a2.ctypes.data, self.md_wm_w2.ctypes.data, self.md_wm_s2.ctypes.data, self.md_wm_c2.ctypes.data,
+            self.md_wm_m2.ctypes.data,
+            self.md_p8_w.ctypes.data, self.md_p8_s.ctypes.data, self.md_p8_x.ctypes.data, self.md_p8_y.ctypes.data,
+            self.md_p8_t.ctypes.data,
+            self.md_p8_w2.ctypes.data, self.md_p8_s2.ctypes.data, self.md_p8_x2.ctypes.data, self.md_p8_y2.ctypes.data,
+            self.md_p8_t2.ctypes.data,
+            self.md_xn.ctypes.data, self.md_ex_bf.ctypes.data, self.md_eh1.ctypes.data, self.md_eh3.ctypes.data,
+            self.md_eha.ctypes.data, self.md_eha_bf.ctypes.data, self.md_eo.ctypes.data,
+        )
         self.md_pos = g.alloc(M, np.uint32, MEM_CACHED)
         self.md_wpos = g.alloc(M, np.uint32, MEM_CACHED)
         self.md_kv0_p = g.alloc(M, np.uint64, MEM_CACHED)
@@ -523,6 +604,18 @@ class BatchDecodeRunner:
             g.barrier()
             g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, 1, 1), (256, 1, 1),
                      [self.md_xbf, m.head_w, self.md_logits, 128, m.local_vocab, dim])
+        elif hasattr(m, "head_i6") and "k_head_i6_s1_t6" in g.kt:
+            # 100% bit-exact 6-bit Cauchy-Schwarz greedy head for N = 2..12 (~2 ms vs ~6 ms BF16!)
+            for c0, c1 in chunks:
+                ck = c1 - c0; rpw6 = 2 if ck >= 3 else 1
+                g.launch(f"k_head_i6_s1_t{ck}", ((m.local_vocab + 4 * rpw6 - 1) // (4 * rpw6), 1, 1), (128, 1, 1),
+                         [m.head_i6, m.head_sc6, self.md_xn[c0:], self.md_head_ap[c0:], m.local_vocab, dim])
+            g.barrier()
+            g.launch("k_head_thr", (N, 1, 1), (256, 1, 1),
+                     [self.md_head_ap, m.head_bd6, self.md_xn, self.md_head_thr, m.local_vocab, dim, 0])
+            g.barrier()
+            g.launch("k_head_i6_s2", ((m.local_vocab + 3) // 4, N, 1), (128, 1, 1),
+                     [m.head_w, self.md_xn, self.md_head_ap, m.head_bd6, self.md_head_thr, self.md_logits, m.local_vocab, dim])
         else:
             for c0, c1 in chunks:
                 ck = c1 - c0
@@ -601,10 +694,15 @@ class BatchDecodeRunner:
         shared_cand = [None] * N
         nb_ar = N * dim * 2
         rt_fmt_e = f"<{N * n_act}i"; rt_fmt_w = f"<{N * n_act}f"; rt_nb = N * n_act * 4
+        _md_prof = (os.environ.get("ATHENA_MD_PROF") == "1") and (m.rank == 0)
+        _mp = {"eng": 0.0, "attn_cpu": 0.0, "comp": 0.0, "gpu_ar1": 0.0, "net_ar1": 0.0,
+               "ffn_sh": 0.0, "moe_pack": 0.0, "nvme_wait": 0.0, "gpu_ar2": 0.0, "net_ar2": 0.0,
+               "head": 0.0, "hits": 0, "misses": 0} if _md_prof else None
 
         for L, (d, (gr1, gr2, gr3_g, gr3_s, gr4)) in enumerate(zip(m.layers, layer_grs)):
             # 0. Multi-token Engram (L=1, 14) — 100% GPU k_wmma_fp8_v3 when N >= 7!
             if d["has_engram"]:
+                if _md_prof: _t0 = time.perf_counter()
                 hids_all = np.stack([eng_all[ti][d["eng_idx"]] for ti in range(N)], axis=0)
                 rows_all = m._engram_fetch_rows(d, hids_all, tag=8700 + L)
                 es_all = d["eng_es"][hids_all]
@@ -615,22 +713,29 @@ class BatchDecodeRunner:
                     g.launch("k_engram_deq_bf16", (192, N, 1), (32, 1, 1), [self.md_eng_ew, self.md_eng_es, self.md_xbf, N])
                     g.barrier()
                     g.launch("k_wmma_fp8_v3", ((r_e + 63) // 64, 1, 1), (128, 1, 1), [self.md_xbf, w_e, self.md_eng_kv, N, r_e, k_e])
-                    g.finish()
                     if m.world == 1:
+                        g.barrier()
                         kv_e = self.md_eng_kv
                     else:
-                        loc = self.md_eng_kv.reshape(-1)[:N * r_e].reshape(N, r_e)
+                        g.barrier()
                         ex_n = m.eng_ex_n
-                        tx_u16 = np.zeros((N, ex_n), dtype=np.uint16)
-                        tx_u16[:, :r_e] = (loc.view(np.uint32) >> 16).astype(np.uint16)
-                        rx_u16 = np.empty((N, ex_n), dtype=np.uint16)
-                        m.link.exchange_raw(memoryview(tx_u16).cast("B"), memoryview(rx_u16).cast("B"))
-                        rx_f = (rx_u16.astype(np.uint32) << 16).view(np.float32)
-                        loc_f = (tx_u16[:, :r_e].astype(np.uint32) << 16).view(np.float32)
-                        if m.rank == 0:
-                            self.md_eng_full[:N, :ex_n] = loc_f; self.md_eng_full[:N, ex_n:] = rx_f[:, :((hc + 1) * dim - ex_n)]
+                        ne_tot = N * ex_n
+                        g.launch("k_f32_to_bf16", ((ne_tot + 511) // 512, 1, 1), (256, 1, 1),
+                                 [self.md_eng_kv, self.md_eng_tx, ne_tot])
+                        g.finish()
+                        nb_e = ne_tot * 2
+                        m.link.exchange_raw(self._md_eng_tx_mv[:nb_e], self._md_eng_rx_mv[:nb_e])
+                        en = ex_n; en1 = (hc + 1) * dim - en
+                        if _C_ENG_UNPACK is not None:
+                            lo_p, hi_p = (self.md_eng_tx.ctypes.data, self.md_eng_rx.ctypes.data) if m.rank == 0 else (self.md_eng_rx.ctypes.data, self.md_eng_tx.ctypes.data)
+                            _C_ENG_UNPACK(lo_p, hi_p, self.md_eng_full.ctypes.data, N, ex_n, en, en1)
                         else:
-                            self.md_eng_full[:N, :ex_n] = rx_f[:, :ex_n]; self.md_eng_full[:N, ex_n:] = loc_f
+                            tx_f = (self.md_eng_tx[:N].astype(np.uint32) << 16).view(np.float32)
+                            rx_f = (self.md_eng_rx[:N].astype(np.uint32) << 16).view(np.float32)
+                            if m.rank == 0:
+                                self.md_eng_full[:N, :en] = tx_f[:, :en]; self.md_eng_full[:N, en:] = rx_f[:, :en1]
+                            else:
+                                self.md_eng_full[:N, :en] = rx_f[:, :en]; self.md_eng_full[:N, en:] = tx_f[:, :en1]
                         kv_e = self.md_eng_full
                     g.launch("k_engram_gate_batch", (hc, N, 1), (256, 1, 1),
                              [self.md_h0, kv_e, self.md_eng_qk[L], hc, dim, eps_bits, _fbits(dim ** -0.5)])
@@ -664,8 +769,10 @@ class BatchDecodeRunner:
                             dot = np.sum(h_np * d["eng_qk"] * key, -1) * rstd * (dim ** -0.5)
                             gate = 1.0 / (1.0 + np.exp(-np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot)))
                             self.md_h0[c0 + ti] = h_np + gate[:, None] * val[None, :]
+                if _md_prof: _mp["eng"] += time.perf_counter() - _t0
 
             # 1. ZERO-COPY PM4 Graph 1 + RoPE + win_kv store!
+            if _md_prof: _t0 = time.perf_counter()
             ratio = d["ratio"]; use_cmp = ratio > 0
             ct, st = m.rope_cmp if use_cmp else m.rope_win
             self.md_kv0_p[:N] = [sl.win_kv[L].ctypes.data for sl in tok_slots]
@@ -681,6 +788,7 @@ class BatchDecodeRunner:
 
             # Per-token causal Compressor (batched WMMA BF16 GEMM for N>=7, ZERO g.finish()!)
             if d["has_comp"]:
+                if _md_prof: _tc0 = time.perf_counter()
                 shared_comp_L = L
                 c_idx = self._md_comp_map[L]
                 if N >= 7:
@@ -689,37 +797,95 @@ class BatchDecodeRunner:
                     if ratio > 1:
                         g.launch("k_wmma_bf16_gemm", (hd // 128, 1, 1), (256, 1, 1), [self.md_xbf, d["comp_wgate"], self.md_csc, 128, hd, dim])
                     g.barrier()
-                for ti, (sl, p_i) in enumerate(zip(tok_slots, tok_pos)):
-                    latent_ready = False
-                    if N >= 7:
-                        ckv_src = self.md_ckv[ti]; csc_src = self.md_csc[ti]
-                    else:
-                        ckv_src = m.s_ckv; csc_src = m.s_csc
-                        m._bf16(d["comp_wkv"], self.md_xn[ti], m.s_ckv, hd, dim)
-                        if ratio > 1: m._bf16(d["comp_wgate"], self.md_xn[ti], m.s_csc, hd, dim)
-                        g.barrier()
-                    if ratio == 1:
-                        m._rmsnorm(ckv_src, d["comp_norm"], m.s_clat, hd); latent_ready = True
-                    else:
-                        if p_i % ratio == 0:
-                            g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [ckv_src, sl.comp_kv_st[L], 0, hd])
-                            g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [csc_src, sl.comp_sc_st[L], 0, hd])
+                if N >= 7 and ratio == 1:
+                    # Fully batched ratio=1 compressor (L=20): 5 barriers instead of 6*N barriers!
+                    ihd = hp["index_head_dim"]
+                    g.launch("k_rmsnorm", (N, 1, 1), (256, 1, 1), [self.md_ckv, d["comp_norm"], self.md_clat, hd, eps_bits]); g.barrier()
+                    for c0, c1 in chunks:
+                        ck = c1 - c0
+                        kn_i = f"k_bf16_gemv_t{ck}" if ck >= 2 else "k_bf16_gemv"
+                        g.launch(kn_i, ((ihd + 3) // 4, 1, 1), (128, 1, 1), [d["idx_wk"], self.md_clat[c0:], self.md_ik[c0:], ihd, hd])
+                    g.barrier()
+                    g.launch("k_rope_multi", (1, N, 1), (32, 1, 1), [self.md_clat, m.rope_cmp[0], m.rope_cmp[1], 1, hd, hp["rope_dim"], self.md_pos, 0])
+                    g.launch("k_rmsnorm", (N, 1, 1), (256, 1, 1), [self.md_ik, d["idx_knorm"], self.md_ikn, ihd, eps_bits]); g.barrier()
+                    g.launch("k_rope_multi", (1, N, 1), (32, 1, 1), [self.md_ikn, m.rope_cmp[0], m.rope_cmp[1], 1, ihd, hp["rope_dim"], self.md_pos, 0]); g.barrier()
+                    for ti, (sl, p_i) in enumerate(zip(tok_slots, tok_pos)):
+                        g.launch("k_quant_fp4_512_slot", (1, 1, 1), (128, 1, 1), [self.md_clat[ti], sl.comp_kv[L], p_i])
+                        g.launch("k_quant_mxfp4_128_slot", (1, 1, 1), (32, 1, 1), [self.md_ikn[ti], sl.idx_k[L], sl.idx_ks[L], p_i])
+                    g.barrier()
+                elif N >= 7 and ratio == 2 and (len(set(id(s) for s in tok_slots)) == N):
+                    # Fully batched ratio=2 compressor (L=2, 8, 14) for distinct slots: 6 barriers instead of 6*N!
+                    ihd = hp["index_head_dim"]
+                    even_any = False
+                    odd_list = []
+                    for ti, (sl, p_i) in enumerate(zip(tok_slots, tok_pos)):
+                        if (p_i & 1) == 0:
+                            even_any = True
+                            g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [self.md_ckv[ti], sl.comp_kv_st[L], 0, hd])
+                            g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [self.md_csc[ti], sl.comp_sc_st[L], 0, hd])
                             if st_snaps is not None:
-                                g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [ckv_src, self.md_st_kv[c_idx], ti, hd])
-                                g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [csc_src, self.md_st_sc[c_idx], ti, hd])
+                                g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [self.md_ckv[ti], self.md_st_kv[c_idx], ti, hd])
+                                g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [self.md_csc[ti], self.md_st_sc[c_idx], ti, hd])
                                 st_snaps[(ti, L)] = (c_idx, ti)
-                            g.barrier()
                         else:
-                            g.launch("k_comp_merge2", (2, 1, 1), (256, 1, 1), [sl.comp_kv_st[L], sl.comp_sc_st[L], ckv_src, csc_src, m.s_ckv, hd]); g.barrier()
-                            m._rmsnorm(m.s_ckv, d["comp_norm"], m.s_clat, hd); latent_ready = True
-                    if latent_ready:
+                            odd_list.append((ti, sl, p_i))
+                    if odd_list:
+                        n_odd = len(odd_list)
+                        for oi, (ti, sl, p_i) in enumerate(odd_list):
+                            g.launch("k_comp_merge2", (2, 1, 1), (256, 1, 1),
+                                     [sl.comp_kv_st[L], sl.comp_sc_st[L], self.md_ckv[ti], self.md_csc[ti], self.md_clat_in[oi], hd])
+                            self.md_odd_pos[oi] = p_i - 1
                         g.barrier()
-                        m._bf16(d["idx_wk"], m.s_clat, m.s_ik, hp["index_head_dim"], hd); g.barrier()
-                        m._rope(m.s_clat, 1, hd, p_i + 1 - ratio, True, 0); g.barrier()
-                        m._rmsnorm(m.s_ik, d["idx_knorm"], m.s_ikn, hp["index_head_dim"])
-                        g.launch("k_quant_fp4_512_slot", (1, 1, 1), (128, 1, 1), [m.s_clat, sl.comp_kv[L], p_i // ratio]); g.barrier()
-                        m._rope(m.s_ikn, 1, hp["index_head_dim"], p_i + 1 - ratio, True, 0); g.barrier()
-                        g.launch("k_quant_mxfp4_128_slot", (1, 1, 1), (32, 1, 1), [m.s_ikn, sl.idx_k[L], sl.idx_ks[L], p_i // ratio]); g.barrier()
+                        g.launch("k_rmsnorm", (n_odd, 1, 1), (256, 1, 1), [self.md_clat_in, d["comp_norm"], self.md_clat, hd, eps_bits]); g.barrier()
+                        co = 0
+                        while co < n_odd:
+                            ck = min(6, n_odd - co)
+                            kn_i = f"k_bf16_gemv_t{ck}" if ck >= 2 else "k_bf16_gemv"
+                            g.launch(kn_i, ((ihd + 3) // 4, 1, 1), (128, 1, 1), [d["idx_wk"], self.md_clat[co:], self.md_ik[co:], ihd, hd])
+                            co += ck
+                        g.barrier()
+                        g.launch("k_rope_multi", (1, n_odd, 1), (32, 1, 1), [self.md_clat, m.rope_cmp[0], m.rope_cmp[1], 1, hd, hp["rope_dim"], self.md_odd_pos, 0])
+                        g.launch("k_rmsnorm", (n_odd, 1, 1), (256, 1, 1), [self.md_ik, d["idx_knorm"], self.md_ikn, ihd, eps_bits]); g.barrier()
+                        g.launch("k_rope_multi", (1, n_odd, 1), (32, 1, 1), [self.md_ikn, m.rope_cmp[0], m.rope_cmp[1], 1, ihd, hp["rope_dim"], self.md_odd_pos, 0]); g.barrier()
+                        for oi, (_ti, sl, p_i) in enumerate(odd_list):
+                            g.launch("k_quant_fp4_512_slot", (1, 1, 1), (128, 1, 1), [self.md_clat[oi], sl.comp_kv[L], p_i >> 1])
+                            g.launch("k_quant_mxfp4_128_slot", (1, 1, 1), (32, 1, 1), [self.md_ikn[oi], sl.idx_k[L], sl.idx_ks[L], p_i >> 1])
+                        g.barrier()
+                    elif even_any:
+                        g.barrier()
+                else:
+                    for ti, (sl, p_i) in enumerate(zip(tok_slots, tok_pos)):
+                        latent_ready = False
+                        if N >= 7:
+                            ckv_src = self.md_ckv[ti]; csc_src = self.md_csc[ti]
+                        else:
+                            ckv_src = m.s_ckv; csc_src = m.s_csc
+                            m._bf16(d["comp_wkv"], self.md_xn[ti], m.s_ckv, hd, dim)
+                            if ratio > 1: m._bf16(d["comp_wgate"], self.md_xn[ti], m.s_csc, hd, dim)
+                            g.barrier()
+                        if ratio == 1:
+                            m._rmsnorm(ckv_src, d["comp_norm"], m.s_clat, hd); latent_ready = True
+                        else:
+                            if p_i % ratio == 0:
+                                g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [ckv_src, sl.comp_kv_st[L], 0, hd])
+                                g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [csc_src, sl.comp_sc_st[L], 0, hd])
+                                if st_snaps is not None:
+                                    g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [ckv_src, self.md_st_kv[c_idx], ti, hd])
+                                    g.launch("k_copy_slot", (2, 1, 1), (256, 1, 1), [csc_src, self.md_st_sc[c_idx], ti, hd])
+                                    st_snaps[(ti, L)] = (c_idx, ti)
+                                g.barrier()
+                            else:
+                                g.launch("k_comp_merge2", (2, 1, 1), (256, 1, 1), [sl.comp_kv_st[L], sl.comp_sc_st[L], ckv_src, csc_src, m.s_ckv, hd]); g.barrier()
+                                m._rmsnorm(m.s_ckv, d["comp_norm"], m.s_clat, hd); latent_ready = True
+                        if latent_ready:
+                            g.barrier()
+                            m._bf16(d["idx_wk"], m.s_clat, m.s_ik, hp["index_head_dim"], hd); g.barrier()
+                            m._rope(m.s_clat, 1, hd, p_i + 1 - ratio, True, 0); g.barrier()
+                            m._rmsnorm(m.s_ik, d["idx_knorm"], m.s_ikn, hp["index_head_dim"])
+                            g.launch("k_quant_fp4_512_slot", (1, 1, 1), (128, 1, 1), [m.s_clat, sl.comp_kv[L], p_i // ratio]); g.barrier()
+                            m._rope(m.s_ikn, 1, hp["index_head_dim"], p_i + 1 - ratio, True, 0); g.barrier()
+                            g.launch("k_quant_mxfp4_128_slot", (1, 1, 1), (32, 1, 1), [m.s_ikn, sl.idx_k[L], sl.idx_ks[L], p_i // ratio]); g.barrier()
+                if _md_prof: _mp["comp"] += time.perf_counter() - _tc0
 
             # Split-Batch GPU Indexer when long context
             if d["has_idx"] and not fast_ctx:
@@ -799,138 +965,272 @@ class BatchDecodeRunner:
             g.launch("k_rope_multi", (lnh, N, 1), (32, 1, 1), [self.md_ao, ct, st, lnh, hd, hp["rope_dim"], self.md_pos, 1])
             g.barrier()
             g.graph_launch(gr2)
+            if _md_prof: _t1 = time.perf_counter(); _mp["attn_cpu"] += _t1 - _t0
             if m.world > 1:
                 g.finish()
+                if _md_prof: _t2 = time.perf_counter(); _mp["gpu_ar1"] += _t2 - _t1
                 m.link.exchange_raw(self._md_tx_mv[:nb_ar], self._md_rx_mv[:nb_ar])
+                if _md_prof: _mp["net_ar1"] += time.perf_counter() - _t2
             else:
                 g.barrier()
 
             # 2. ZERO-DRAIN OVERLAPPED FFN: kick gr3_g -> fence_r -> IMMEDIATELY kick gr3_s -> CPU packs MoE while GPU runs shared_experts!
+            if _md_prof: _t0 = time.perf_counter()
             g.graph_launch(gr3_g)
             fence_r = g.submit()
             g.graph_launch(gr3_s)
             g._kick()
             g.wait(fence_r)
+            if _md_prof: _t1 = time.perf_counter(); _mp["ffn_sh"] += _t1 - _t0; _t0 = _t1
 
-            flat_e_all = struct.unpack(rt_fmt_e, self._md_top_e_mv[:rt_nb])
-            flat_w_all = struct.unpack(rt_fmt_w, self._md_top_w_mv[:rt_nb])
+            # 3. ONE UNIFIED MoE PASS ACROSS ALL N TOKENS! (C fastpath c_medium_moe_prep/pack_wave for N >= 8!)
+            use_c_md = (_C_MD_PREP is not None and _C_MD_PACK is not None and (N >= 8 or m.world == 1))
+            if use_c_md:
+                n_uniq = _C_MD_PREP(
+                    self.md_top_e.ctypes.data, self.md_top_w.ctypes.data, m.hot_owner[L].ctypes.data,
+                    N, n_act, m.rank, m.world,
+                    self.md_tok_cnt.ctypes.data, self.md_tok_map.ctypes.data, self.md_tok_w.ctypes.data,
+                    self.md_gidx.ctypes.data,
+                    self._c_md_ue.ctypes.data, self._c_md_st.ctypes.data, self._c_md_ct.ctypes.data,
+                    self._c_md_meta.ctypes.data,
+                )
+                n_all = int(self._c_md_meta[1])
+                has_wmma = bool(self._c_md_meta[2])
+                if n_uniq > 0:
+                    ue_list = self._c_md_ue[:n_uniq].tolist()
+                    cnt_list = self._c_md_ct[:n_uniq].tolist()
+                    _thr_env = os.environ.get("ATHENA_BATCH_STREAM_THR")
+                    if _thr_env is not None and _thr_env != "":
+                        s_thr = int(_thr_env)
+                    else:
+                        s_thr = 0 if N < 8 else (1 if N < 24 else (2 if N < 48 else 3))
+                    slots_e, ready_e, wait_st = m._fetch_experts_begin(L, ue_list, counts=cnt_list, stream_max_cnt=s_thr)
+                    sptr_v = self._c_md_sptr
+                    for ii, sl_e in enumerate(slots_e):
+                        sptr_v[ii, 0] = sl_e[6]; sptr_v[ii, 1] = sl_e[7]; sptr_v[ii, 2] = sl_e[8]
+                        sptr_v[ii, 3] = sl_e[9]; sptr_v[ii, 4] = sl_e[10]; sptr_v[ii, 5] = sl_e[11]
+                    if has_wmma:
+                        g.launch("k_gather_rows_bf16", ((dim + 1023) // 1024, n_all, 1), (256, 1, 1),
+                                 [self.md_xn, self.md_gidx, self.md_ex_bf, dim])
+                        g.barrier()
 
-            # 3. ONE UNIFIED MoE PASS ACROSS ALL N TOKENS!
-            flat_t = np.repeat(np.arange(N, dtype=np.int32), n_act)
-            flat_e = np.array(flat_e_all, dtype=np.int32)
-            flat_w = np.array(flat_w_all, dtype=np.float32)
-            if m.world == 1:
-                le, lt, lw = flat_e, flat_t, flat_w
-            elif N >= 8:
-                ho_L = m.hot_owner[L]
-                owners = ho_L[flat_e]
-                owners = np.where(owners >= 0, owners, flat_e & 1)
-                mask = owners == m.rank
-                le, lt, lw = flat_e[mask], flat_t[mask], flat_w[mask]
+                    def _emit_c_wave(want_r, b_n1, b_nw, b_o1, b_ot1, b_o2, b_ot2):
+                        _C_MD_PACK(
+                            ctypes.byref(self._c_md_bufs),
+                            sptr_v.ctypes.data,
+                            self._c_md_rdy.ctypes.data if want_r >= 0 else 0,
+                            want_r,
+                            self._c_md_st.ctypes.data, self._c_md_ct.ctypes.data, self.md_gidx.ctypes.data,
+                            n_uniq, dim, inter,
+                            b_n1, b_nw, b_o1, b_ot1, b_o2, b_ot2,
+                            self._c_md_res.ctypes.data, self._c_md_rgs.ctypes.data,
+                        )
+                        n1 = int(self._c_md_res[0]); nw = int(self._c_md_res[1])
+                        o1_e = int(self._c_md_res[2]); ot1_e = int(self._c_md_res[3])
+                        o2_e = int(self._c_md_res[4]); ot2_e = int(self._c_md_res[5])
+                        if n1:
+                            i1 = 2 * b_n1
+                            g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1),
+                                     [self.md_me_w[i1:], self.md_me_s[i1:], self.md_me_x[i1:], self.md_me_y[i1:], inter, dim])
+                        if nw:
+                            iw = 2 * b_nw
+                            g.launch("k_wmma_mxfp4_v3_me", ((inter + 63) // 64, 1, 2 * nw), (128, 1, 1),
+                                     [self.md_wm_a[iw:], self.md_wm_w[iw:], self.md_wm_s[iw:], self.md_wm_c[iw:], self.md_wm_m[iw:], inter, dim])
+                        rgs = self._c_md_rgs
+                        for ri in range(3):
+                            rn1c = int(rgs[ri, 2])
+                            if rn1c:
+                                cnt_r = int(rgs[ri, 0]); ro1 = int(rgs[ri, 1]); rot1 = int(rgs[ri, 3])
+                                g.launch(f"k_p8_5120_t{cnt_r}_me", ((inter + 31) // 32, rn1c, 1), (128, 1, 1),
+                                         [self.md_p8_w[ro1:], self.md_p8_s[ro1:], self.md_p8_x[ro1:], self.md_p8_y[ro1:], self.md_p8_t[rot1:], dim, inter, inter])
+                        g.barrier()
+                        g.launch("k_swiglu", ((n_all * inter + 255) // 256, 1, 1), (256, 1, 1),
+                                 [self.md_eh1, self.md_eh3, self.md_eha, n_all * inter, lim_bits, _fbits(1.0)])
+                        g.barrier()
+                        if nw:
+                            g.launch("k_f32_to_bf16", ((n_all * inter + 511) // 512, 1, 1), (256, 1, 1),
+                                     [self.md_eha, self.md_eha_bf, n_all * inter])
+                            g.barrier()
+                        if n1:
+                            g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1),
+                                     [self.md_me_w2[b_n1:], self.md_me_s2[b_n1:], self.md_me_x2[b_n1:], self.md_me_y2[b_n1:], dim, inter])
+                        if nw:
+                            g.launch("k_wmma_mxfp4_v3_me", ((dim + 63) // 64, 1, nw), (128, 1, 1),
+                                     [self.md_wm_a2[b_nw:], self.md_wm_w2[b_nw:], self.md_wm_s2[b_nw:], self.md_wm_c2[b_nw:], self.md_wm_m2[b_nw:], dim, inter])
+                        for ri in range(3):
+                            rn2c = int(rgs[ri, 5])
+                            if rn2c:
+                                cnt_r = int(rgs[ri, 0]); ro2 = int(rgs[ri, 4]); rot2 = int(rgs[ri, 6])
+                                g.launch(f"k_p8_2304_t{cnt_r}_me", ((dim + 31) // 32, rn2c, 1), (128, 1, 1),
+                                         [self.md_p8_w2[ro2:], self.md_p8_s2[ro2:], self.md_p8_x2[ro2:], self.md_p8_y2[ro2:], self.md_p8_t2[rot2:], inter, dim, dim])
+                        g.barrier()
+                        return b_n1 + n1, b_nw + nw, o1_e, ot1_e, o2_e, ot2_e
+
+                    if wait_st is None:
+                        if _md_prof: _mp["hits"] += n_uniq
+                        _emit_c_wave(-1, 0, 0, 0, 0, 0, 0)
+                    else:
+                        rdy_arr = self._c_md_rdy
+                        n_hit = 0
+                        for ii, ok in enumerate(ready_e):
+                            rdy_arr[ii] = 1 if ok else 0
+                            if ok: n_hit += 1
+                        n_miss = n_uniq - n_hit
+                        if _md_prof: _mp["hits"] += n_hit; _mp["misses"] += n_miss
+                        b_n1 = b_nw = b_o1 = b_ot1 = b_o2 = b_ot2 = 0
+                        if n_hit:
+                            b_n1, b_nw, b_o1, b_ot1, b_o2, b_ot2 = _emit_c_wave(1, 0, 0, 0, 0, 0, 0)
+                            g._kick()
+                        if _md_prof: _tn0 = time.perf_counter()
+                        m._fetch_experts_wait(wait_st)
+                        if _md_prof: _mp["nvme_wait"] += time.perf_counter() - _tn0
+                        if n_miss:
+                            _emit_c_wave(0, b_n1, b_nw, b_o1, b_ot1, b_o2, b_ot2)
+
+                    g.launch("k_reduce_tok_w_f32", ((dim + 255) // 256, N, 1), (256, 1, 1),
+                             [self.md_sub, self.md_eo, self.md_tok_map, self.md_tok_w, self.md_tok_cnt, dim])
+                    g.barrier()
             else:
+                flat_e_all = struct.unpack(rt_fmt_e, self._md_top_e_mv[:rt_nb])
+                flat_w_all = struct.unpack(rt_fmt_w, self._md_top_w_mv[:rt_nb])
+                flat_t = np.repeat(np.arange(N, dtype=np.int32), n_act)
+                flat_e = np.array(flat_e_all, dtype=np.int32)
+                flat_w = np.array(flat_w_all, dtype=np.float32)
                 who = vf._assign_distinct_balanced(L, sorted(set(flat_e_all)))
                 mask = np.array([who[e] == m.rank for e in flat_e_all], dtype=bool)
                 le, lt, lw = flat_e[mask], flat_t[mask], flat_w[mask]
+                if len(le):
+                    order = np.argsort(le, kind="stable"); le, lt, lw = le[order], lt[order], lw[order]
+                    uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
+                    n_all = len(lt)
+                    cnt_list = counts.tolist()
+                    st_list = starts.tolist()
+                    slots_e, ready_e, wait_st = m._fetch_experts_begin(L, uniq_e.tolist(), counts=cnt_list, stream_max_cnt=0)
+                    ord_t = np.argsort(lt, kind="stable"); lt_s = lt[ord_t]
+                    t_cnt = np.bincount(lt_s, minlength=N).astype(np.uint32); t_cnt_i = t_cnt.astype(np.int64)
+                    pos_in_tok = np.arange(n_all, dtype=np.int64) - np.repeat(np.cumsum(t_cnt_i) - t_cnt_i, t_cnt_i)
+                    t_map = np.zeros((N, 8), dtype=np.uint32); t_w = np.zeros((N, 8), dtype=np.float32)
+                    t_map[lt_s, pos_in_tok] = ord_t.astype(np.uint32); t_w[lt_s, pos_in_tok] = lw[ord_t]
+                    self.md_tok_cnt[:N] = t_cnt; self.md_tok_map[:N] = t_map; self.md_tok_w[:N] = t_w
 
-            if len(le):
-                order = np.argsort(le, kind="stable"); le, lt, lw = le[order], lt[order], lw[order]
-                uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
-                n_all = len(lt)
-                slots_e = m._fetch_experts_parallel(L, uniq_e.tolist())
-                ord_t = np.argsort(lt, kind="stable"); lt_s = lt[ord_t]
-                t_cnt = np.bincount(lt_s, minlength=N).astype(np.uint32); t_cnt_i = t_cnt.astype(np.int64)
-                pos_in_tok = np.arange(n_all, dtype=np.int64) - np.repeat(np.cumsum(t_cnt_i) - t_cnt_i, t_cnt_i)
-                t_map = np.zeros((N, 8), dtype=np.uint32); t_w = np.zeros((N, 8), dtype=np.float32)
-                t_map[lt_s, pos_in_tok] = ord_t.astype(np.uint32); t_w[lt_s, pos_in_tok] = lw[ord_t]
-                self.md_tok_cnt[:N] = t_cnt; self.md_tok_map[:N] = t_map; self.md_tok_w[:N] = t_w
+                    lt_list = lt.tolist()
+                    has_wmma = any(c >= 5 for c in cnt_list)
+                    if has_wmma:
+                        self.md_gidx[:n_all] = lt
+                        g.launch("k_gather_rows_bf16", ((dim + 1023) // 1024, n_all, 1), (256, 1, 1), [self.md_xn, self.md_gidx, self.md_ex_bf, dim])
+                        g.barrier()
 
-                lt_list = lt.tolist()
-                has_wmma = any(c >= 5 for c in counts.tolist())
-                if has_wmma:
-                    self.md_gidx[:n_all] = lt
-                    g.launch("k_gather_rows_bf16", ((dim + 1023) // 1024, n_all, 1), (256, 1, 1), [self.md_xn, self.md_gidx, self.md_ex_bf, dim])
-                    g.barrier()
+                    xn_b = self.md_xn.ctypes.data; ex_b = self.md_ex_bf.ctypes.data
+                    e1_b = self.md_eh1.ctypes.data; e3_b = self.md_eh3.ctypes.data
+                    ea_b = self.md_eha.ctypes.data; eab_b = self.md_eha_bf.ctypes.data; eo_b = self.md_eo.ctypes.data
 
-                xn_b = self.md_xn.ctypes.data; ex_b = self.md_ex_bf.ctypes.data
-                e1_b = self.md_eh1.ctypes.data; e3_b = self.md_eh3.ctypes.data
-                ea_b = self.md_eha.ctypes.data; eab_b = self.md_eha_bf.ctypes.data; eo_b = self.md_eo.ctypes.data
-                w_l=[]; s_l=[]; x_l=[]; y_l=[]; w2_l=[]; s2_l=[]; x2_l=[]; y2_l=[]
-                wa_l=[]; ww_l=[]; ws_l=[]; wc_l=[]; wm_l=[]
-                wa2_l=[]; ww2_l=[]; ws2_l=[]; wc2_l=[]; wm2_l=[]
-                p8_by = {2: [], 3: [], 4: []}
-                for sl_e, s0, cnt in zip(slots_e, starts.tolist(), counts.tolist()):
-                    if cnt == 1:
-                        w_l += [sl_e[6], sl_e[8]]; s_l += [sl_e[7], sl_e[9]]
-                        xt = xn_b + lt_list[s0] * dim * 4; x_l += [xt, xt]; y_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]
-                        w2_l.append(sl_e[10]); s2_l.append(sl_e[11]); x2_l.append(ea_b + s0 * inter * 4); y2_l.append(eo_b + s0 * dim * 4)
-                    elif cnt <= 4:
-                        p8_by[cnt].append((sl_e, s0, lt_list[s0:s0 + cnt]))
+                    def _emit_md_wave(idxs, b_n1, b_nw, b_o1, b_ot1, b_o2, b_ot2):
+                        w_l=[]; s_l=[]; x_l=[]; y_l=[]; w2_l=[]; s2_l=[]; x2_l=[]; y2_l=[]
+                        wa_l=[]; ww_l=[]; ws_l=[]; wc_l=[]; wm_l=[]
+                        wa2_l=[]; ww2_l=[]; ws2_l=[]; wc2_l=[]; wm2_l=[]
+                        p8_by = {2: [], 3: [], 4: []}
+                        for ii in idxs:
+                            sl_e = slots_e[ii]; s0 = st_list[ii]; cnt = cnt_list[ii]
+                            if cnt == 1:
+                                w_l += [sl_e[6], sl_e[8]]; s_l += [sl_e[7], sl_e[9]]
+                                xt = xn_b + lt_list[s0] * dim * 4; x_l += [xt, xt]; y_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]
+                                w2_l.append(sl_e[10]); s2_l.append(sl_e[11]); x2_l.append(ea_b + s0 * inter * 4); y2_l.append(eo_b + s0 * dim * 4)
+                            elif cnt <= 4:
+                                p8_by[cnt].append((sl_e, s0, lt_list[s0:s0 + cnt]))
+                            else:
+                                xp = ex_b + s0 * dim * 2
+                                wa_l += [xp, xp]; ww_l += [sl_e[6], sl_e[8]]; ws_l += [sl_e[7], sl_e[9]]
+                                wc_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]; wm_l += [cnt, cnt]
+                                wa2_l.append(eab_b + s0 * inter * 2); ww2_l.append(sl_e[10]); ws2_l.append(sl_e[11])
+                                wc2_l.append(eo_b + s0 * dim * 4); wm2_l.append(cnt)
+                        n1 = len(w2_l); nw = len(wa2_l)
+                        if n1:
+                            i1 = 2 * b_n1
+                            self.md_me_w[i1:i1+2*n1]=w_l; self.md_me_s[i1:i1+2*n1]=s_l; self.md_me_x[i1:i1+2*n1]=x_l; self.md_me_y[i1:i1+2*n1]=y_l
+                            self.md_me_w2[b_n1:b_n1+n1]=w2_l; self.md_me_s2[b_n1:b_n1+n1]=s2_l; self.md_me_x2[b_n1:b_n1+n1]=x2_l; self.md_me_y2[b_n1:b_n1+n1]=y2_l
+                            g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1),
+                                     [self.md_me_w[i1:], self.md_me_s[i1:], self.md_me_x[i1:], self.md_me_y[i1:], inter, dim])
+                        if nw:
+                            iw = 2 * b_nw
+                            self.md_wm_a[iw:iw+2*nw]=wa_l; self.md_wm_w[iw:iw+2*nw]=ww_l; self.md_wm_s[iw:iw+2*nw]=ws_l; self.md_wm_c[iw:iw+2*nw]=wc_l; self.md_wm_m[iw:iw+2*nw]=wm_l
+                            self.md_wm_a2[b_nw:b_nw+nw]=wa2_l; self.md_wm_w2[b_nw:b_nw+nw]=ww2_l; self.md_wm_s2[b_nw:b_nw+nw]=ws2_l; self.md_wm_c2[b_nw:b_nw+nw]=wc2_l; self.md_wm_m2[b_nw:b_nw+nw]=wm2_l
+                            g.launch("k_wmma_mxfp4_v3_me", ((inter + 63) // 64, 1, 2 * nw), (128, 1, 1),
+                                     [self.md_wm_a[iw:], self.md_wm_w[iw:], self.md_wm_s[iw:], self.md_wm_c[iw:], self.md_wm_m[iw:], inter, dim])
+                        p8_ranges = []
+                        o1 = b_o1; ot1 = b_ot1; o2 = b_o2; ot2 = b_ot2
+                        pw_l=[]; ps_l=[]; px_l=[]; py_l=[]; pt_l=[]
+                        pw2_l=[]; ps2_l=[]; px2_l=[]; py2_l=[]; pt2_l=[]
+                        for cnt in (2, 3, 4):
+                            jlist = p8_by[cnt]
+                            if not jlist: continue
+                            nj = len(jlist)
+                            p8_ranges.append((cnt, o1, 2 * nj, ot1, o2, nj, ot2))
+                            seq_c = list(range(cnt))
+                            for sl_e, s0, tc in jlist:
+                                pw_l += [sl_e[6], sl_e[8]]; ps_l += [sl_e[7], sl_e[9]]
+                                px_l += [xn_b, xn_b]; py_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]
+                                pt_l.extend(tc); pt_l.extend(tc)
+                                pw2_l.append(sl_e[10]); ps2_l.append(sl_e[11])
+                                px2_l.append(ea_b + s0 * inter * 4); py2_l.append(eo_b + s0 * dim * 4)
+                                pt2_l.extend(seq_c)
+                            o1 += 2 * nj; ot1 += 2 * nj * cnt; o2 += nj; ot2 += nj * cnt
+                        if o1 > b_o1:
+                            self.md_p8_w[b_o1:o1]=pw_l; self.md_p8_s[b_o1:o1]=ps_l; self.md_p8_x[b_o1:o1]=px_l; self.md_p8_y[b_o1:o1]=py_l; self.md_p8_t[b_ot1:ot1]=pt_l
+                            self.md_p8_w2[b_o2:o2]=pw2_l; self.md_p8_s2[b_o2:o2]=ps2_l; self.md_p8_x2[b_o2:o2]=px2_l; self.md_p8_y2[b_o2:o2]=py2_l; self.md_p8_t2[b_ot2:ot2]=pt2_l
+                            for cnt, ro1, rn1c, rot1, _, _, _ in p8_ranges:
+                                g.launch(f"k_p8_5120_t{cnt}_me", ((inter + 31) // 32, rn1c, 1), (128, 1, 1),
+                                         [self.md_p8_w[ro1:], self.md_p8_s[ro1:], self.md_p8_x[ro1:], self.md_p8_y[ro1:], self.md_p8_t[rot1:], dim, inter, inter])
+                        g.barrier()
+                        g.launch("k_swiglu", ((n_all * inter + 255) // 256, 1, 1), (256, 1, 1), [self.md_eh1, self.md_eh3, self.md_eha, n_all * inter, lim_bits, _fbits(1.0)])
+                        g.barrier()
+                        if nw:
+                            g.launch("k_f32_to_bf16", ((n_all * inter + 511) // 512, 1, 1), (256, 1, 1), [self.md_eha, self.md_eha_bf, n_all * inter])
+                            g.barrier()
+                        if n1:
+                            g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1),
+                                     [self.md_me_w2[b_n1:], self.md_me_s2[b_n1:], self.md_me_x2[b_n1:], self.md_me_y2[b_n1:], dim, inter])
+                        if nw:
+                            g.launch("k_wmma_mxfp4_v3_me", ((dim + 63) // 64, 1, nw), (128, 1, 1),
+                                     [self.md_wm_a2[b_nw:], self.md_wm_w2[b_nw:], self.md_wm_s2[b_nw:], self.md_wm_c2[b_nw:], self.md_wm_m2[b_nw:], dim, inter])
+                        if o2 > b_o2:
+                            for cnt, _, _, _, ro2, rn2c, rot2 in p8_ranges:
+                                g.launch(f"k_p8_2304_t{cnt}_me", ((dim + 31) // 32, rn2c, 1), (128, 1, 1),
+                                         [self.md_p8_w2[ro2:], self.md_p8_s2[ro2:], self.md_p8_x2[ro2:], self.md_p8_y2[ro2:], self.md_p8_t2[rot2:], inter, dim, dim])
+                        g.barrier()
+                        return b_n1 + n1, b_nw + nw, o1, ot1, o2, ot2
+
+                    if wait_st is None:
+                        if _md_prof: _mp["hits"] += len(slots_e)
+                        _emit_md_wave(range(len(slots_e)), 0, 0, 0, 0, 0, 0)
                     else:
-                        xp = ex_b + s0 * dim * 2
-                        wa_l += [xp, xp]; ww_l += [sl_e[6], sl_e[8]]; ws_l += [sl_e[7], sl_e[9]]
-                        wc_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]; wm_l += [cnt, cnt]
-                        wa2_l.append(eab_b + s0 * inter * 2); ww2_l.append(sl_e[10]); ws2_l.append(sl_e[11])
-                        wc2_l.append(eo_b + s0 * dim * 4); wm2_l.append(cnt)
-                n1 = len(w2_l); nw = len(wa2_l)
-                if n1:
-                    self.md_me_w[:2*n1]=w_l; self.md_me_s[:2*n1]=s_l; self.md_me_x[:2*n1]=x_l; self.md_me_y[:2*n1]=y_l
-                    self.md_me_w2[:n1]=w2_l; self.md_me_s2[:n1]=s2_l; self.md_me_x2[:n1]=x2_l; self.md_me_y2[:n1]=y2_l
-                    g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1), [self.md_me_w, self.md_me_s, self.md_me_x, self.md_me_y, inter, dim])
-                if nw:
-                    self.md_wm_a[:2*nw]=wa_l; self.md_wm_w[:2*nw]=ww_l; self.md_wm_s[:2*nw]=ws_l; self.md_wm_c[:2*nw]=wc_l; self.md_wm_m[:2*nw]=wm_l
-                    self.md_wm_a2[:nw]=wa2_l; self.md_wm_w2[:nw]=ww2_l; self.md_wm_s2[:nw]=ws2_l; self.md_wm_c2[:nw]=wc2_l; self.md_wm_m2[:nw]=wm2_l
-                    g.launch("k_wmma_mxfp4_v3_me", ((inter + 63) // 64, 1, 2 * nw), (128, 1, 1), [self.md_wm_a, self.md_wm_w, self.md_wm_s, self.md_wm_c, self.md_wm_m, inter, dim])
-                # 1-dispatch multi-expert k_p8_5120_t{2,3,4}_me (205 GB/s, bit-exact!)
-                p8_ranges = []
-                off1 = 0; off1_t = 0; off2 = 0; off2_t = 0
-                pw_l=[]; ps_l=[]; px_l=[]; py_l=[]; pt_l=[]
-                pw2_l=[]; ps2_l=[]; px2_l=[]; py2_l=[]; pt2_l=[]
-                for cnt in (2, 3, 4):
-                    jlist = p8_by[cnt]
-                    if not jlist: continue
-                    nj = len(jlist)
-                    p8_ranges.append((cnt, off1, 2 * nj, off1_t, off2, nj, off2_t))
-                    seq_c = list(range(cnt))
-                    for sl_e, s0, tc in jlist:
-                        pw_l += [sl_e[6], sl_e[8]]; ps_l += [sl_e[7], sl_e[9]]
-                        px_l += [xn_b, xn_b]; py_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]
-                        pt_l.extend(tc); pt_l.extend(tc)
-                        pw2_l.append(sl_e[10]); ps2_l.append(sl_e[11])
-                        px2_l.append(ea_b + s0 * inter * 4); py2_l.append(eo_b + s0 * dim * 4)
-                        pt2_l.extend(seq_c)
-                    off1 += 2 * nj; off1_t += 2 * nj * cnt; off2 += nj; off2_t += nj * cnt
-                if off1:
-                    self.md_p8_w[:off1]=pw_l; self.md_p8_s[:off1]=ps_l; self.md_p8_x[:off1]=px_l; self.md_p8_y[:off1]=py_l; self.md_p8_t[:off1_t]=pt_l
-                    self.md_p8_w2[:off2]=pw2_l; self.md_p8_s2[:off2]=ps2_l; self.md_p8_x2[:off2]=px2_l; self.md_p8_y2[:off2]=py2_l; self.md_p8_t2[:off2_t]=pt2_l
-                    for cnt, o1, n1c, ot1, _, _, _ in p8_ranges:
-                        g.launch(f"k_p8_5120_t{cnt}_me", ((inter + 31) // 32, n1c, 1), (128, 1, 1),
-                                 [self.md_p8_w[o1:], self.md_p8_s[o1:], self.md_p8_x[o1:], self.md_p8_y[o1:], self.md_p8_t[ot1:], dim, inter, inter])
-                g.barrier()
-                g.launch("k_swiglu", ((n_all * inter + 255) // 256, 1, 1), (256, 1, 1), [self.md_eh1, self.md_eh3, self.md_eha, n_all * inter, lim_bits, _fbits(1.0)])
-                g.barrier()
-                if has_wmma:
-                    g.launch("k_f32_to_bf16", ((n_all * inter + 511) // 512, 1, 1), (256, 1, 1), [self.md_eha, self.md_eha_bf, n_all * inter])
+                        hit_idx = [ii for ii, ok in enumerate(ready_e) if ok]
+                        miss_idx = [ii for ii, ok in enumerate(ready_e) if not ok]
+                        if _md_prof: _mp["hits"] += len(hit_idx); _mp["misses"] += len(miss_idx)
+                        b_n1 = b_nw = b_o1 = b_ot1 = b_o2 = b_ot2 = 0
+                        if hit_idx:
+                            b_n1, b_nw, b_o1, b_ot1, b_o2, b_ot2 = _emit_md_wave(hit_idx, 0, 0, 0, 0, 0, 0)
+                            g._kick()
+                        if _md_prof: _tn0 = time.perf_counter()
+                        m._fetch_experts_wait(wait_st)
+                        if _md_prof: _mp["nvme_wait"] += time.perf_counter() - _tn0
+                        if miss_idx:
+                            _emit_md_wave(miss_idx, b_n1, b_nw, b_o1, b_ot1, b_o2, b_ot2)
+
+                    g.launch("k_reduce_tok_w_f32", ((dim + 255) // 256, N, 1), (256, 1, 1), [self.md_sub, self.md_eo, self.md_tok_map, self.md_tok_w, self.md_tok_cnt, dim])
                     g.barrier()
-                if n1:
-                    g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1), [self.md_me_w2, self.md_me_s2, self.md_me_x2, self.md_me_y2, dim, inter])
-                if nw:
-                    g.launch("k_wmma_mxfp4_v3_me", ((dim + 63) // 64, 1, nw), (128, 1, 1), [self.md_wm_a2, self.md_wm_w2, self.md_wm_s2, self.md_wm_c2, self.md_wm_m2, dim, inter])
-                if off2:
-                    for cnt, _, _, _, o2, n2c, ot2 in p8_ranges:
-                        g.launch(f"k_p8_2304_t{cnt}_me", ((dim + 31) // 32, n2c, 1), (128, 1, 1),
-                                 [self.md_p8_w2[o2:], self.md_p8_s2[o2:], self.md_p8_x2[o2:], self.md_p8_y2[o2:], self.md_p8_t2[ot2:], inter, dim, dim])
-                g.barrier()
-                g.launch("k_reduce_tok_w_f32", ((dim + 255) // 256, N, 1), (256, 1, 1), [self.md_sub, self.md_eo, self.md_tok_map, self.md_tok_w, self.md_tok_cnt, dim])
-                g.barrier()
+            if _md_prof: _t1 = time.perf_counter(); _mp["moe_pack"] += (_t1 - _t0)
 
             if m.world > 1:
                 g.launch("k_f32_to_bf16", ((N * dim + 511) // 512, 1, 1), (256, 1, 1), [self.md_sub, self.md_tx_bf, N * dim])
                 g.finish()
+                if _md_prof: _t2 = time.perf_counter(); _mp["gpu_ar2"] += _t2 - _t1
                 m.link.exchange_raw(self._md_tx_mv[:nb_ar], self._md_rx_mv[:nb_ar])
+                if _md_prof: _mp["net_ar2"] += time.perf_counter() - _t2
             g.graph_launch(gr4)
             g.barrier()
 
         # 4. ZERO-COPY PM4 lm_head (6-bit screened for N<=12, full WMMA BF16 for N>=13)!
+        if _md_prof: _th0 = time.perf_counter()
         if not any_sample or N >= 13:
             g.graph_launch(gr_head); g.finish()
         else:
@@ -945,6 +1245,13 @@ class BatchDecodeRunner:
             g.launch("k_head_thr", (N, 1, 1), (256, 1, 1), [self.md_head_ap, m.head_bd6, self.md_xn, self.md_head_thr, m.local_vocab, dim, _fbits(14.0)]); g.barrier()
             g.launch("k_head_i6_s2", ((m.local_vocab + 3) // 4, N, 1), (128, 1, 1),
                      [m.head_w, self.md_xn, self.md_head_ap, m.head_bd6, self.md_head_thr, self.md_logits, m.local_vocab, dim]); g.finish()
+        if _md_prof:
+            _mp["head"] = time.perf_counter() - _th0
+            _mp["moe_pack"] -= _mp["nvme_wait"]
+            tot = sum(v for k, v in _mp.items() if k not in ("hits", "misses")) * 1e3
+            print(f"MD_PROF(N={N:2d}, h={_mp['hits']:4d}, m={_mp['misses']:3d}): "
+                  + " ".join(f"{k}={_mp[k]*1e3:.1f}" for k in ("eng","attn_cpu","comp","gpu_ar1","net_ar1","ffn_sh","moe_pack","nvme_wait","gpu_ar2","net_ar2","head"))
+                  + f" | tot={tot:.1f}ms ({N/(tot*1e-3):.1f} tok/s)", file=sys.stderr, flush=True)
         return self.md_logits[:N]
 
     def compute_lookup(self, slots, last_tokens, max_k=None):
@@ -964,63 +1271,75 @@ class BatchDecodeRunner:
             drafts.append(d); mlens.append(ml)
         return drafts, mlens
 
-    def step_dspark_batch(self, slots, last_tokens, draft_k=3, lookup=None, lookup_mlen=None):
-        """TRUE 1-PASS Batched DSpark for B = 1..16 simultaneous conversations!
+    def step_dspark_batch(self, slots, last_tokens, draft_k=3, lookup=None, lookup_mlen=None,
+                          temps=None, top_ps=None, top_ks=None, rngs=None):
+        """TRUE 1-PASS Batched DSpark for B = 1..32 greedy and B = 2..8 stochastic (exact Leviathan p/q)!
         Uses 1-pass ds.draft_batch() + 1-pass PM4 v3 target verify + 1-pass ds.feed_main_batch().
         `lookup`/`lookup_mlen`: leader-computed longest-match lookup drafts and their match lengths.
-        Rank 0 is the sole authority for DraftGate decisions (broadcasting the B-byte choice mask
-        to Rank 1 so B=1/B>=2 transitions or env differences can never desync ranks)."""
+        Rank 0 is the sole authority for DraftGate & sampling decisions."""
         m = self.m; ds = m.dspark; hp = m.hp; win = hp["window"]
         B = len(slots)
-        assert ds is not None and ds.loaded and 1 <= B <= 16
+        do_samp = (temps is not None)
+        assert ds is not None and ds.loaded and 1 <= B <= 32
         dk = min(draft_k, max(1, (64 // B) - 1))
-        pcum_b = 0.18 if B <= 2 else (0.22 if B <= 4 else (0.24 if B <= 8 else 0.28))
+        pcum_b = 0.14 if do_samp else (0.18 if B <= 2 else (0.22 if B <= 4 else (0.24 if B <= 8 else 0.28)))
 
-        all_drafts = ds.draft_batch(slots, last_tokens, draft_k=dk, pcum=pcum_b)
-        # ---- lookup vs DSpark: compete per slot on Rank 0, broadcast exact take lengths to Rank 1 ----
+        if do_samp:
+            all_drafts, all_q = ds.draft_batch(slots, last_tokens, draft_k=dk, pcum=pcum_b,
+                                               temps=temps, top_ps=top_ps, top_ks=top_ks, rngs=rngs)
+        elif B <= 16:
+            all_drafts = ds.draft_batch(slots, last_tokens, draft_k=dk, pcum=pcum_b)
+            all_q = None
+        else:
+            d_a = ds.draft_batch(slots[:16], last_tokens[:16], draft_k=dk, pcum=pcum_b)
+            d_b = ds.draft_batch(slots[16:], last_tokens[16:], draft_k=dk, pcum=pcum_b)
+            all_drafts = d_a + d_b
+            all_q = None
+        # ---- lookup vs DSpark: compete per slot on Rank 0 (greedy mode; stochastic keeps DSpark q(x)) ----
         src = ["ds"] * B; used_n = [len(d) for d in all_drafts]
         gates = []
         for sl in slots:
             if sl._gate is None:
                 sl._gate = DraftGate()
             gates.append(sl._gate)
-        take_lens = bytearray(B)
-        if m.rank == 0:
-            if lookup is None:
-                lookup, lookup_mlen = self.compute_lookup(slots, last_tokens)
-            if lookup is not None and getattr(m, "lookup_enabled", LOOKUP_ENABLED):
-                mk_cfg = getattr(m, "lookup_max_k", None)
-                mk = LOOKUP_MAX_K if mk_cfg is None else int(mk_cfg)
-                cap_b = min(mk, max(1, VERIFY_ROWS // B - 1)) if mk > 0 else 0
-                for b in range(B):
-                    D = all_drafts[b]
-                    L = lookup[b][:cap_b] if (cap_b > 0 and b < len(lookup)) else []
-                    ml = lookup_mlen[b] if lookup_mlen and b < len(lookup_mlen) else 0
-                    take, s = gates[b].choose(D, L, ml)
-                    if take and L:
-                        all_drafts[b] = L
-                        take_lens[b] = min(255, len(L))
-                    else:
-                        all_drafts[b] = D[:dk]
-                        take_lens[b] = 0
-                    src[b] = s; used_n[b] = len(all_drafts[b])
-                    if getattr(m, "lookup_stats", False):
-                        if L: m.lk_fire += 1
-                        if take:
-                            m.lk_win += 1
-                            m.lk_extra += max(0, len(L) - len(D))
-                            m.lk_toks = getattr(m, "lk_toks", 0) + len(L)
-        if m.world > 1:
-            rx_take = bytearray(B)
-            m.link.exchange_raw(memoryview(take_lens), memoryview(rx_take))
-            if m.rank != 0:
-                for b in range(B):
-                    ln = rx_take[b]
-                    if ln > 0 and lookup is not None and b < len(lookup):
-                        all_drafts[b] = lookup[b][:ln]
-                    else:
-                        all_drafts[b] = all_drafts[b][:dk]
-                    used_n[b] = len(all_drafts[b])
+        if not do_samp:
+            take_lens = bytearray(B)
+            if m.rank == 0:
+                if lookup is None:
+                    lookup, lookup_mlen = self.compute_lookup(slots, last_tokens)
+                if lookup is not None and getattr(m, "lookup_enabled", LOOKUP_ENABLED):
+                    mk_cfg = getattr(m, "lookup_max_k", None)
+                    mk = LOOKUP_MAX_K if mk_cfg is None else int(mk_cfg)
+                    cap_b = min(mk, max(1, VERIFY_ROWS // B - 1)) if mk > 0 else 0
+                    for b in range(B):
+                        D = all_drafts[b]
+                        L = lookup[b][:cap_b] if (cap_b > 0 and b < len(lookup)) else []
+                        ml = lookup_mlen[b] if lookup_mlen and b < len(lookup_mlen) else 0
+                        take, s = gates[b].choose(D, L, ml)
+                        if take and L:
+                            all_drafts[b] = L
+                            take_lens[b] = min(255, len(L))
+                        else:
+                            all_drafts[b] = D[:dk]
+                            take_lens[b] = 0
+                        src[b] = s; used_n[b] = len(all_drafts[b])
+                        if getattr(m, "lookup_stats", False):
+                            if L: m.lk_fire += 1
+                            if take:
+                                m.lk_win += 1
+                                m.lk_extra += max(0, len(L) - len(D))
+                                m.lk_toks = getattr(m, "lk_toks", 0) + len(L)
+            if m.world > 1:
+                rx_take = bytearray(B)
+                m.link.exchange_raw(memoryview(take_lens), memoryview(rx_take))
+                if m.rank != 0:
+                    for b in range(B):
+                        ln = rx_take[b]
+                        if ln > 0 and lookup is not None and b < len(lookup):
+                            all_drafts[b] = lookup[b][:ln]
+                        else:
+                            all_drafts[b] = all_drafts[b][:dk]
+                        used_n[b] = len(all_drafts[b])
         seqs = [[last_tokens[b]] + all_drafts[b] for b in range(B)]
 
         saves = []
@@ -1043,66 +1362,126 @@ class BatchDecodeRunner:
         staged = (N_tot > 1)
         if N_tot == 1:
             sl0 = slots[0]; sl0.copy_to_active()
-            lg_all = m.step(flat_toks[0])[None, :]
-            preds = [m.greedy_token(lg_all[0])]
+            lg_all = m.step(flat_toks[0], full_logits=do_samp)[None, :]
+            preds = None if do_samp else [m.greedy_token(lg_all[0])]
             cap_h = [m.cap_h1[0][None, :], m.cap_h1[1][None, :], m.cap_h1[2][None, :]]
             sl0.copy_from_active()
             sl0.pos = saves[0][0]
         else:
-            lg_all = self._step_tokens_medium(tok_slots, flat_toks, tok_pos, any_sample=False, capture_h=True, win_guard=max_seq_k - 1, st_snaps=st_snaps, stage_win=True)
-            preds = m.greedy_tokens_batch(lg_all, N_tot)
+            lg_all = self._step_tokens_medium(tok_slots, flat_toks, tok_pos, any_sample=do_samp, capture_h=True, win_guard=max_seq_k - 1, st_snaps=st_snaps, stage_win=True)
+            preds = None if do_samp else m.greedy_tokens_from_am(N_tot)
             cap_h = self.md_cap_h
 
         stop_ids = {m.tokenizer.eos_id, m.eot_id}
         out_accepted = []
         n_accs = []; pos0s = []
-        for b, (sl, seq, (o0, o1), (p0, w_idx, st_bak, eng_len)) in enumerate(zip(slots, seqs, offsets, saves)):
-            Lk = o1 - o0
-            acc_toks = []
-            n_acc = 0
-            for j in range(Lk - 1):
-                t_pred = preds[o0 + j]
-                acc_toks.append(t_pred)
-                n_acc += 1
-                if t_pred != seq[j + 1]:
-                    break
+        if do_samp:
+            # 1-exchange batched target top-256 + exact Leviathan p/q rejection sampling on Rank 0!
+            max_t = max((float(t) for t in temps), default=1.0)
+            delta_t = (14.0 * max(1.0, max_t)) if m.rank == 0 else 20.0
+            tx_t = m._pack_topk_many(lg_all, N_tot, k_cap=256, delta=delta_t)
+            if m.world > 1:
+                rx_t = np.empty_like(tx_t)
+                m.link.exchange_raw(memoryview(tx_t).cast("B"), memoryview(rx_t).cast("B"))
             else:
-                acc_toks.append(preds[o0 + Lk - 1])
-                n_acc = Lk
-
+                rx_t = None
+            n_acc_tx = bytearray(B)
+            r0_acc_toks = [None] * B
             if m.rank == 0:
-                gates[b].update(src[b], used_n[b], n_acc)
+                for b in range(B):
+                    o0, o1 = offsets[b]
+                    rng_b = rngs[b] if (rngs is not None and b < len(rngs)) else None
+                    acc_b, nxt_b = m.verify_sample_from_packed(
+                        tx_t[o0:o1], (rx_t[o0:o1] if rx_t is not None else None),
+                        all_drafts[b], temperature=float(temps[b]), top_p=float(top_ps[b]),
+                        top_k=int(top_ks[b]), rng=rng_b, q_dists=all_q[b],
+                    )
+                    at = all_drafts[b][:acc_b] + [nxt_b]
+                    na = acc_b + 1
+                    for j_s in range(na):
+                        if seqs[b][j_s] in stop_ids:
+                            na = j_s + 1; at = at[:na]; break
+                    r0_acc_toks[b] = at
+                    n_acc_tx[b] = na
+                    gates[b].update("ds", used_n[b], na)
+            if m.world > 1:
+                n_acc_rx = bytearray(B)
+                m.link.exchange_raw(memoryview(n_acc_tx), memoryview(n_acc_rx))
+                n_acc_use = n_acc_tx if m.rank == 0 else n_acc_rx
+            else:
+                n_acc_use = n_acc_tx
+            for b, (sl, seq, (o0, o1), (p0, w_idx, st_bak, eng_len)) in enumerate(zip(slots, seqs, offsets, saves)):
+                Lk = o1 - o0
+                n_acc = int(n_acc_use[b])
+                acc_toks = r0_acc_toks[b] if m.rank == 0 else [0] * n_acc
+                if staged and n_acc > 0:
+                    acc_slots = w_idx[:n_acc]
+                    for L in range(len(m.layers)):
+                        sl.win_kv[L][acc_slots] = sl.win_kv[L][win:win + n_acc]
+                if n_acc < Lk:
+                    sl.engram.history = sl.engram.history[:eng_len + n_acc]
+                    if ((p0 + n_acc) & 1) == 1:
+                        even_ti = o0 + n_acc - 1
+                        for L in sl.comp_kv_st:
+                            if (even_ti, L) in st_snaps:
+                                c_idx, snap_ti = st_snaps[(even_ti, L)]
+                                sl.comp_kv_st[L][0] = self.md_st_kv[c_idx, snap_ti]
+                                sl.comp_sc_st[L][0] = self.md_st_sc[c_idx, snap_ti]
+                            else:
+                                sl.comp_kv_st[L][:] = st_bak[L][0]
+                                sl.comp_sc_st[L][:] = st_bak[L][1]
+                sl.pos = p0 + n_acc
+                sl.tokens.extend(seq[:n_acc])
+                n_accs.append(n_acc); pos0s.append(p0)
+                out_accepted.append(acc_toks)
+        else:
+            for b, (sl, seq, (o0, o1), (p0, w_idx, st_bak, eng_len)) in enumerate(zip(slots, seqs, offsets, saves)):
+                Lk = o1 - o0
+                acc_toks = []
+                n_acc = 0
+                for j in range(Lk - 1):
+                    t_pred = preds[o0 + j]
+                    acc_toks.append(t_pred)
+                    n_acc += 1
+                    if t_pred != seq[j + 1]:
+                        break
+                else:
+                    acc_toks.append(preds[o0 + Lk - 1])
+                    n_acc = Lk
 
-            # Truncate committed KV at EOS/EOT so RadixPrefixCache never stores post-EOS tokens.
-            for j_s in range(n_acc):
-                if seq[j_s] in stop_ids:
-                    n_acc = j_s + 1
-                    acc_toks = acc_toks[:n_acc]
-                    break
+                if m.rank == 0:
+                    gates[b].update(src[b], used_n[b], n_acc)
 
-            # Commit ONLY accepted staged win_kv rows into the ring buffer (rejected rows never touched 0..win-1!)
-            if staged and n_acc > 0:
-                acc_slots = w_idx[:n_acc]
-                for L in range(len(m.layers)):
-                    sl.win_kv[L][acc_slots] = sl.win_kv[L][win:win + n_acc]
+                # Truncate committed KV at EOS/EOT so RadixPrefixCache never stores post-EOS tokens.
+                for j_s in range(n_acc):
+                    if seq[j_s] in stop_ids:
+                        n_acc = j_s + 1
+                        acc_toks = acc_toks[:n_acc]
+                        break
 
-            if n_acc < Lk:
-                sl.engram.history = sl.engram.history[:eng_len + n_acc]
-                if ((p0 + n_acc) & 1) == 1:
-                    even_ti = o0 + n_acc - 1
-                    for L in sl.comp_kv_st:
-                        if (even_ti, L) in st_snaps:
-                            c_idx, snap_ti = st_snaps[(even_ti, L)]
-                            sl.comp_kv_st[L][0] = self.md_st_kv[c_idx, snap_ti]
-                            sl.comp_sc_st[L][0] = self.md_st_sc[c_idx, snap_ti]
-                        else:
-                            sl.comp_kv_st[L][:] = st_bak[L][0]
-                            sl.comp_sc_st[L][:] = st_bak[L][1]
+                # Commit ONLY accepted staged win_kv rows into the ring buffer (rejected rows never touched 0..win-1!)
+                if staged and n_acc > 0:
+                    acc_slots = w_idx[:n_acc]
+                    for L in range(len(m.layers)):
+                        sl.win_kv[L][acc_slots] = sl.win_kv[L][win:win + n_acc]
 
-            sl.pos = p0 + n_acc
-            sl.tokens.extend(seq[:n_acc])
-            n_accs.append(n_acc); pos0s.append(p0)
-            out_accepted.append(acc_toks)
+                if n_acc < Lk:
+                    sl.engram.history = sl.engram.history[:eng_len + n_acc]
+                    if ((p0 + n_acc) & 1) == 1:
+                        even_ti = o0 + n_acc - 1
+                        for L in sl.comp_kv_st:
+                            if (even_ti, L) in st_snaps:
+                                c_idx, snap_ti = st_snaps[(even_ti, L)]
+                                sl.comp_kv_st[L][0] = self.md_st_kv[c_idx, snap_ti]
+                                sl.comp_sc_st[L][0] = self.md_st_sc[c_idx, snap_ti]
+                            else:
+                                sl.comp_kv_st[L][:] = st_bak[L][0]
+                                sl.comp_sc_st[L][:] = st_bak[L][1]
+
+                sl.pos = p0 + n_acc
+                sl.tokens.extend(seq[:n_acc])
+                n_accs.append(n_acc); pos0s.append(p0)
+                out_accepted.append(acc_toks)
 
         if B == 1 and n_accs[0] <= 6:
             sl0 = slots[0]
@@ -1608,6 +1987,83 @@ class BatchDecodeRunner:
                 m.dspark.feed_main_batch(slots[c0:c1], self.lg_cap_h, [(i, i + 1) for i in range(c0, c1)], [1] * (c1 - c0), pos_list[c0:c1])
         return self.lg_logits[:B]
 
+    def prefill_pack_medium(self, slots, seqs, pos0s, finals=None, any_sample=False, use_ds=False, need_head=True, reqs=None, rngs=None):
+        """Chunk-packed multi-request prefill (total tokens N <= 64) in ONE _step_tokens_medium pass!
+        `finals[j]`: 1 if seqs[j] ends prompt j (returns first_tok for those slices only). 100% bit-exact!"""
+        m = self.m; hp = m.hp; win = hp["window"]
+        M = len(slots)
+        if finals is None:
+            finals = [1] * M
+        tok_slots = []; flat_toks = []; tok_pos = []; offsets = []
+        cur = 0
+        for sl, seq, p0 in zip(slots, seqs, pos0s):
+            Lk = len(seq)
+            sl.pos = p0
+            offsets.append((cur, cur + Lk))
+            for j, tid in enumerate(seq):
+                tok_slots.append(sl); flat_toks.append(tid); tok_pos.append(p0 + j)
+            cur += Lk
+        N = len(flat_toks)
+        assert 2 <= N <= 64
+        lg_all = self._step_tokens_medium(tok_slots, flat_toks, tok_pos, any_sample=(any_sample and need_head), capture_h=use_ds, stage_win=True)
+        for sl, seq, p0 in zip(slots, seqs, pos0s):
+            Lk = len(seq)
+            idx = [(p0 + j) & (win - 1) for j in range(Lk)]
+            for L in range(len(m.layers)):
+                sl.win_kv[L][idx] = sl.win_kv[L][win:win + Lk]
+            sl.pos = p0 + Lk
+            sl.tokens.extend(seq)
+        if use_ds and m.dspark is not None and m.dspark.loaded and all(sl.ds_win_kv for sl in slots):
+            n_accs = [len(seq) for seq in seqs]
+            m.dspark.feed_main_batch(slots, self.md_cap_h, offsets, n_accs, pos0s)
+        fin_idxs = [j for j, f in enumerate(finals) if f]
+        if not fin_idxs or not need_head:
+            return {}
+        if not any_sample:
+            preds = m.greedy_tokens_from_am(N)
+            return {j: preds[offsets[j][1] - 1] for j in fin_idxs}
+        k_cap = 256
+        nf = len(fin_idxs)
+        max_t = max((float(reqs[j].temperature) for j in fin_idxs), default=1.0) if reqs else 1.0
+        delta = (14.0 * max(1.0, max_t)) if m.rank == 0 else 20.0
+        tx = np.empty((nf, k_cap * 2), dtype=np.float64)
+        for fi, j in enumerate(fin_idxs):
+            tx[fi] = m._gpu_pack_topk_rows(lg_all[offsets[j][1] - 1], 1, k_cap=k_cap, delta=delta)[0]
+        if m.world > 1:
+            rx = np.empty_like(tx)
+            m.link.exchange_raw(memoryview(tx).cast("B"), memoryview(rx).cast("B"))
+        else:
+            rx = None
+        if m.rank != 0:
+            return {}
+        out = {}
+        for fi, j in enumerate(fin_idxs):
+            r = reqs[j]
+            if rx is not None:
+                vals = np.concatenate([tx[fi, :k_cap], rx[fi, :k_cap]])
+                gids = np.concatenate([tx[fi, k_cap:], rx[fi, k_cap:]]).astype(np.int64)
+            else:
+                vals = tx[fi, :k_cap]; gids = tx[fi, k_cap:].astype(np.int64)
+            order = np.lexsort((gids, -vals))
+            vals = vals[order]; gids = gids[order]
+            temp = float(r.temperature)
+            if temp <= 0.0:
+                out[j] = int(gids[0]); continue
+            if r.top_k > 0:
+                vals = vals[:r.top_k]; gids = gids[:r.top_k]
+            valid = vals > -1e29
+            if np.any(valid):
+                vals = vals[valid]; gids = gids[valid]
+            p = np.exp((vals - vals[0]) / max(temp, 1e-5))
+            p /= np.sum(p)
+            if 0.0 < r.top_p < 1.0:
+                cdf = np.cumsum(p)
+                cut = min(int(np.searchsorted(cdf, r.top_p)) + 1, len(p))
+                p = p[:cut]; gids = gids[:cut]; p /= np.sum(p)
+            rng = rngs.get(r.req_id) if rngs is not None else None
+            out[j] = int((rng if rng is not None else np.random).choice(gids, p=p))
+        return out
+
     def step_batch(self, slots, token_ids, any_sample=False):
         """Run ONE shared-weight forward step for B (2..6) independent conversations simultaneously.
         Updates each slot's KV caches, engram history, tokens, and pos += 1. Returns vf.logits[:B]."""
@@ -1632,6 +2088,8 @@ class BatchDecodeRunner:
         layer_grs, gr_head = vf._build_graphs(B, fused_attn=False)
         if any_sample:
             gr_head = self._get_head_samp(B)
+        elif B in vf._gr_head_greedy:
+            gr_head = vf._gr_head_greedy[B]
 
         nb_ar = B * dim * 2
         tx_ar = vf._tx_mv[:nb_ar]; rx_ar = vf._rx_mv[:nb_ar]
@@ -1667,14 +2125,17 @@ class BatchDecodeRunner:
         shared_cand = [None] * B
 
         for L, (d, (gr1, gr2, gr3_gate, gr3_sh, gr4)) in enumerate(zip(m.layers, layer_grs)):
-            # 0. Multi-conversation Engram
+            # 0. Multi-conversation Engram (C AVX2 deq/unpack + exchange_raw + GPU k_engram_gate_batch!)
             if d["has_engram"]:
                 hids_all = np.stack([eng_all[b][d["eng_idx"]] for b in range(B)], axis=0)
                 rows_all = m._engram_fetch_rows(d, hids_all, tag=8900 + L)
-                es_all = d["eng_es"][hids_all]
-                for b in range(B):
-                    deq = E4M3[rows_all[b]].reshape(24, 8, 32) * EXP2_E8M0[es_all[b]][:, :, None]
-                    vf.eng_in[b] = deq.reshape(-1)
+                es_all = np.ascontiguousarray(d["eng_es"][hids_all])
+                if _C_ENG_DEQ is not None and rows_all.flags["C_CONTIGUOUS"]:
+                    _C_ENG_DEQ(rows_all.ctypes.data, es_all.ctypes.data, E4M3.ctypes.data, EXP2_E8M0.ctypes.data, vf.eng_in.ctypes.data, B)
+                else:
+                    for b in range(B):
+                        deq = E4M3[rows_all[b]].reshape(24, 8, 32) * EXP2_E8M0[es_all[b]][:, :, None]
+                        vf.eng_in[b] = deq.reshape(-1)
                 if m.world > 1:
                     vf._fp8_k(d["eng_wkv"], vf.eng_in, vf.eng_loc, B, ys=m.eng_ex_n)
                     g.barrier()
@@ -1682,27 +2143,39 @@ class BatchDecodeRunner:
                     g.launch("k_f32_to_bf16", ((ne_tot + 511) // 512, 1, 1), (256, 1, 1), [vf.eng_loc, vf.eng_tx, ne_tot])
                     g.finish()
                     nb_e = ne_tot * 2
-                    m.link.exchange_bytes(memoryview(vf.eng_tx).cast("B")[:nb_e], memoryview(vf.eng_rx).cast("B")[:nb_e], tag=380 + L)
+                    m.link.exchange_raw(vf._eng_tx_mv[:nb_e], vf._eng_rx_mv[:nb_e])
                     en = m.eng_ex_n; en1 = (hc + 1) * dim - en
-                    for b in range(B):
+                    if _C_ENG_UNPACK is not None:
+                        lo_p, hi_p = (vf.eng_tx.ctypes.data, vf.eng_rx.ctypes.data) if m.rank == 0 else (vf.eng_rx.ctypes.data, vf.eng_tx.ctypes.data)
+                        _C_ENG_UNPACK(lo_p, hi_p, vf.eng_kv.ctypes.data, B, m.eng_ex_n, en, en1)
+                    else:
+                        tx_f = (vf.eng_tx[:B].astype(np.uint32) << 16).view(np.float32)
+                        rx_f = (vf.eng_rx[:B].astype(np.uint32) << 16).view(np.float32)
                         if m.rank == 0:
-                            vf.eng_kv[b, :en] = (vf.eng_tx[b, :en].astype(np.uint32) << 16).view(np.float32)
-                            vf.eng_kv[b, en:] = (vf.eng_rx[b, :en1].astype(np.uint32) << 16).view(np.float32)
+                            vf.eng_kv[:B, :en] = tx_f[:, :en]; vf.eng_kv[:B, en:] = rx_f[:, :en1]
                         else:
-                            vf.eng_kv[b, :en] = (vf.eng_rx[b, :en].astype(np.uint32) << 16).view(np.float32)
-                            vf.eng_kv[b, en:] = (vf.eng_tx[b, :en1].astype(np.uint32) << 16).view(np.float32)
+                            vf.eng_kv[:B, :en] = rx_f[:, :en]; vf.eng_kv[:B, en:] = tx_f[:, :en1]
                 else:
-                    vf._fp8_k(d["eng_wkv"], vf.eng_in, vf.eng_loc, B); g.finish()
-                    vf.eng_kv[:B] = vf.eng_loc[:B]
-                for b in range(B):
-                    h_np = vf.h0[b]; kv_e = vf.eng_kv[b]
-                    key = kv_e[:hc * dim].reshape(hc, dim); val = kv_e[hc * dim:]
-                    rstd = (1.0 / np.sqrt(np.mean(h_np * h_np, -1) + hp["norm_eps"])) * (
-                        1.0 / np.sqrt(np.mean(key * key, -1) + hp["norm_eps"])
-                    )
-                    dot = np.sum(h_np * d["eng_qk"] * key, -1) * rstd * (dim ** -0.5)
-                    gate = 1.0 / (1.0 + np.exp(-np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot)))
-                    vf.h0[b] = h_np + gate[:, None] * val[None, :]
+                    vf._fp8_k(d["eng_wkv"], vf.eng_in, vf.eng_loc, B)
+                    if vf._has_eng_gate_gpu:
+                        g.barrier()
+                    else:
+                        g.finish(); vf.eng_kv[:B] = vf.eng_loc[:B]
+                if vf._has_eng_gate_gpu:
+                    kv_g = vf.eng_kv if m.world > 1 else vf.eng_loc
+                    g.launch("k_engram_gate_batch", (hc, B, 1), (256, 1, 1),
+                             [vf.h0, kv_g, vf._eng_qk_gpu[L], hc, dim, _fbits(hp["norm_eps"]), _fbits(dim ** -0.5)])
+                    g.barrier()
+                else:
+                    for b in range(B):
+                        h_np = vf.h0[b]; kv_e = vf.eng_kv[b]
+                        key = kv_e[:hc * dim].reshape(hc, dim); val = kv_e[hc * dim:]
+                        rstd = (1.0 / np.sqrt(np.mean(h_np * h_np, -1) + hp["norm_eps"])) * (
+                            1.0 / np.sqrt(np.mean(key * key, -1) + hp["norm_eps"])
+                        )
+                        dot = np.sum(h_np * d["eng_qk"] * key, -1) * rstd * (dim ** -0.5)
+                        gate = 1.0 / (1.0 + np.exp(-np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot)))
+                        vf.h0[b] = h_np + gate[:, None] * val[None, :]
 
             # 1. PM4 Graph 1 + Per-slot RoPE + Per-slot win_kv copy!
             ratio = d["ratio"]; use_cmp = ratio > 0
@@ -1844,104 +2317,146 @@ class BatchDecodeRunner:
             else:
                 g.barrier()
 
-            # 2. Zero-drain overlapped FFN + MoE (identical to VerifyRunner!)
+            # 2. Zero-drain overlapped FFN + C Warm-Hit MoE Fastpath (identical to VerifyRunner!)
             g.graph_launch(gr3_gate)
             fence_r = g.submit()
             g.graph_launch(gr3_sh)
             g._kick()
             g.wait(fence_r)
 
-            flat_e = struct.unpack(rt_fmt_e, vf._top_e_mv[:rt_nb])
-            flat_w = struct.unpack(rt_fmt_w, vf._top_w_mv[:rt_nb])
-            all_e = sorted(set(flat_e))
-            who = vf._assign_distinct_balanced(L, all_e)
-            by_exp = {}
-            for b in range(B):
-                base_k = b * n_act
-                for ki in range(n_act):
-                    eid = flat_e[base_k + ki]
-                    if who[eid] == m.rank:
-                        by_exp.setdefault(eid, []).append((b, flat_w[base_k + ki]))
+            c_done = False
+            if (vf._c_moe_ok and _C_MOE_FAST is not None and not m._fast_cold_skip
+                    and not m._trace_dir and not m._prefetch_futs):
+                cq = vf._c_q
+                cq.put = g._put; cq.committed = g._committed; cq.koff = g._koff
+                cq.open = 1 if g._open else 0; cq.code_dirty = 1 if g.code_dirty else 0
+                st = g._state
+                if st:
+                    cq.st_valid = 1
+                    cq.st_pgm, cq.st_rsrc1, cq.st_rsrc2, cq.st_rsrc3, cq.st_bx, cq.st_by, cq.st_bz = st
+                else:
+                    cq.st_valid = 0
+                rc_c = _C_MOE_FAST(
+                    ctypes.byref(cq), vf._c_ks, ctypes.byref(vf._c_ms),
+                    vf.top_e.ctypes.data, vf.top_w.ctypes.data,
+                    m.hot_owner[L].ctypes.data, m._slot_ptrs[L].ctypes.data,
+                    B, n_act, m.rank, dim, inter, lim_bits,
+                    vf._c_hit_eids.ctypes.data,
+                )
+                if rc_c >= 0:
+                    g._put = cq.put; g._committed = cq.committed; g._koff = cq.koff
+                    g._open = bool(cq.open); g.code_dirty = bool(cq.code_dirty)
+                    if cq.st_valid:
+                        g._state = (cq.st_pgm, cq.st_rsrc1, cq.st_rsrc2, cq.st_rsrc3, cq.st_bx, cq.st_by, cq.st_bz)
+                    m.exp_hits += rc_c
+                    clk = m._evict_clock
+                    el = m._exp_last; st_set = m._step_touched; ef = m._exp_freq
+                    h_eids = vf._c_hit_eids
+                    for hi in range(rc_c):
+                        clk += 1
+                        key = (L, int(h_eids[hi]))
+                        el[key] = clk; st_set.add(key); ef[key] = min(ef.get(key, 1) + 1, 64)
+                    m._evict_clock = clk
+                    if m.world > 1:
+                        g.finish()
+                        m.link.exchange_raw(tx_ar, rx_ar)
+                    c_done = True
 
-            tok_slots = [[] for _ in range(B)]
-            if by_exp:
-                eids_sorted = sorted(by_exp.keys())
-                slots_e = m._fetch_experts_parallel(L, eids_sorted)
-                jobs = []; cur_s = 0
-                w_l = []; s_l = []; x_l = []; y_l = []
-                w2_l = []; s2_l = []; x2_l = []; y2_l = []; rw_all = []
-                xn_b = vf.xn.ctypes.data; e1_b = vf.eh1.ctypes.data; e3_b = vf.eh3.ctypes.data
-                ea_b = vf.eha.ctypes.data; eo_b = vf.eo.ctypes.data
-                for sl_e, eid in zip(slots_e, eids_sorted):
-                    pairs = by_exp[eid]
-                    for off in range(0, len(pairs), 4):
-                        ch = pairs[off:off + 4]
-                        t_c = [p[0] for p in ch]; w_c = [p[1] for p in ch]
-                        rw_all.extend(w_c)
-                        for bi, tok in enumerate(t_c): tok_slots[tok].append(cur_s + bi)
-                        if len(t_c) == 1:
-                            w_l.append(sl_e[6]); w_l.append(sl_e[8]); s_l.append(sl_e[7]); s_l.append(sl_e[9])
-                            xt = xn_b + t_c[0] * dim * 4
-                            x_l.append(xt); x_l.append(xt)
-                            y_l.append(e1_b + cur_s * inter * 4); y_l.append(e3_b + cur_s * inter * 4)
-                            w2_l.append(sl_e[10]); s2_l.append(sl_e[11])
-                            x2_l.append(ea_b + cur_s * inter * 4); y2_l.append(eo_b + cur_s * dim * 4)
-                        jobs.append((sl_e, t_c, cur_s))
-                        cur_s += len(ch)
-                n1 = len(w2_l)
-                if n1:
-                    struct.pack_into(f"<{2*n1}Q", vf._me_w_mv, 0, *w_l)
-                    struct.pack_into(f"<{2*n1}Q", vf._me_s_mv, 0, *s_l)
-                    struct.pack_into(f"<{2*n1}Q", vf._me_x_mv, 0, *x_l)
-                    struct.pack_into(f"<{2*n1}Q", vf._me_y_mv, 0, *y_l)
-                    struct.pack_into(f"<{n1}Q", vf._me_w2_mv, 0, *w2_l)
-                    struct.pack_into(f"<{n1}Q", vf._me_s2_mv, 0, *s2_l)
-                    struct.pack_into(f"<{n1}Q", vf._me_x2_mv, 0, *x2_l)
-                    struct.pack_into(f"<{n1}Q", vf._me_y2_mv, 0, *y2_l)
-                struct.pack_into(f"<{cur_s}f", vf._me_rw_mv, 0, *rw_all)
-                if n1:
-                    g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1),
-                             [vf.me_w, vf.me_s, vf.me_x, vf.me_y, inter, dim])
-                for sl_e, t_c, s0 in jobs:
-                    nt = len(t_c)
-                    if nt > 1:
-                        g.launch(f"k_p8_5120_t{nt}", ((inter + 31) // 32, 1, 1), (128, 1, 1),
-                                 [sl_e[0], sl_e[1], xn_b, e1_b + s0 * inter * 4, dim, inter, inter] + t_c)
-                        g.launch(f"k_p8_5120_t{nt}", ((inter + 31) // 32, 1, 1), (128, 1, 1),
-                                 [sl_e[2], sl_e[3], xn_b, e3_b + s0 * inter * 4, dim, inter, inter] + t_c)
-                g.barrier()
-                g.launch("k_swiglu_me", ((inter + 255) // 256, cur_s, 1), (256, 1, 1),
-                         [vf.eh1, vf.eh3, vf.eha, vf.me_rw, inter, lim_bits])
-                g.barrier()
-                if n1:
-                    g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1),
-                             [vf.me_w2, vf.me_s2, vf.me_x2, vf.me_y2, dim, inter])
-                for sl_e, t_c, s0 in jobs:
-                    nt = len(t_c)
-                    if nt > 1:
-                        g.launch(f"k_p8_2304_t{nt}", ((dim + 31) // 32, 1, 1), (128, 1, 1),
-                                 [sl_e[4], sl_e[5], ea_b + s0 * inter * 4, eo_b + s0 * dim * 4, inter, dim, dim] + list(range(nt)))
-                g.barrier()
+            if not c_done:
+                flat_e = struct.unpack(rt_fmt_e, vf._top_e_mv[:rt_nb])
+                flat_w = struct.unpack(rt_fmt_w, vf._top_w_mv[:rt_nb])
+                all_e = sorted(set(flat_e))
+                who = vf._assign_distinct_balanced(L, all_e)
+                by_exp = {}
+                for b in range(B):
+                    base_k = b * n_act
+                    for ki in range(n_act):
+                        eid = flat_e[base_k + ki]
+                        if who[eid] == m.rank:
+                            by_exp.setdefault(eid, []).append((b, flat_w[base_k + ki]))
 
-            t_cnts = [len(v) for v in tok_slots]
-            struct.pack_into(f"<{B}I", vf._tok_cnt_mv, 0, *t_cnts)
-            for tok, v in enumerate(tok_slots):
-                if v: struct.pack_into(f"<{len(v)}I", vf._tok_map_mv, tok * 32, *v)
-            if m.world > 1:
-                g.launch("k_reduce_tok_bf16", ((dim + 511) // 512, B, 1), (256, 1, 1),
-                         [vf.sub, vf.eo, vf.tok_map, vf.tok_cnt, vf.tx_bf16, dim])
-                g.finish()
-                m.link.exchange_raw(tx_ar, rx_ar)
-            else:
+                tok_slots = [[] for _ in range(B)]
+                if by_exp:
+                    eids_sorted = sorted(by_exp.keys())
+                    slots_e = m._fetch_experts_parallel(L, eids_sorted)
+                    jobs = []; cur_s = 0
+                    w_l = []; s_l = []; x_l = []; y_l = []
+                    w2_l = []; s2_l = []; x2_l = []; y2_l = []; rw_all = []
+                    xn_b = vf.xn.ctypes.data; e1_b = vf.eh1.ctypes.data; e3_b = vf.eh3.ctypes.data
+                    ea_b = vf.eha.ctypes.data; eo_b = vf.eo.ctypes.data
+                    for sl_e, eid in zip(slots_e, eids_sorted):
+                        pairs = by_exp[eid]
+                        for off in range(0, len(pairs), 4):
+                            ch = pairs[off:off + 4]
+                            t_c = [p[0] for p in ch]; w_c = [p[1] for p in ch]
+                            rw_all.extend(w_c)
+                            for bi, tok in enumerate(t_c): tok_slots[tok].append(cur_s + bi)
+                            if len(t_c) == 1:
+                                w_l.append(sl_e[6]); w_l.append(sl_e[8]); s_l.append(sl_e[7]); s_l.append(sl_e[9])
+                                xt = xn_b + t_c[0] * dim * 4
+                                x_l.append(xt); x_l.append(xt)
+                                y_l.append(e1_b + cur_s * inter * 4); y_l.append(e3_b + cur_s * inter * 4)
+                                w2_l.append(sl_e[10]); s2_l.append(sl_e[11])
+                                x2_l.append(ea_b + cur_s * inter * 4); y2_l.append(eo_b + cur_s * dim * 4)
+                            jobs.append((sl_e, t_c, cur_s))
+                            cur_s += len(ch)
+                    n1 = len(w2_l)
+                    if n1:
+                        struct.pack_into(f"<{2*n1}Q", vf._me_w_mv, 0, *w_l)
+                        struct.pack_into(f"<{2*n1}Q", vf._me_s_mv, 0, *s_l)
+                        struct.pack_into(f"<{2*n1}Q", vf._me_x_mv, 0, *x_l)
+                        struct.pack_into(f"<{2*n1}Q", vf._me_y_mv, 0, *y_l)
+                        struct.pack_into(f"<{n1}Q", vf._me_w2_mv, 0, *w2_l)
+                        struct.pack_into(f"<{n1}Q", vf._me_s2_mv, 0, *s2_l)
+                        struct.pack_into(f"<{n1}Q", vf._me_x2_mv, 0, *x2_l)
+                        struct.pack_into(f"<{n1}Q", vf._me_y2_mv, 0, *y2_l)
+                    struct.pack_into(f"<{cur_s}f", vf._me_rw_mv, 0, *rw_all)
+                    if n1:
+                        g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1),
+                                 [vf.me_w, vf.me_s, vf.me_x, vf.me_y, inter, dim])
+                    for sl_e, t_c, s0 in jobs:
+                        nt = len(t_c)
+                        if nt > 1:
+                            g.launch(f"k_p8_5120_t{nt}", ((inter + 31) // 32, 1, 1), (128, 1, 1),
+                                     [sl_e[0], sl_e[1], xn_b, e1_b + s0 * inter * 4, dim, inter, inter] + t_c)
+                            g.launch(f"k_p8_5120_t{nt}", ((inter + 31) // 32, 1, 1), (128, 1, 1),
+                                     [sl_e[2], sl_e[3], xn_b, e3_b + s0 * inter * 4, dim, inter, inter] + t_c)
+                    g.barrier()
+                    g.launch("k_swiglu_me", ((inter + 255) // 256, cur_s, 1), (256, 1, 1),
+                             [vf.eh1, vf.eh3, vf.eha, vf.me_rw, inter, lim_bits])
+                    g.barrier()
+                    if n1:
+                        g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1),
+                                 [vf.me_w2, vf.me_s2, vf.me_x2, vf.me_y2, dim, inter])
+                    for sl_e, t_c, s0 in jobs:
+                        nt = len(t_c)
+                        if nt > 1:
+                            g.launch(f"k_p8_2304_t{nt}", ((dim + 31) // 32, 1, 1), (128, 1, 1),
+                                     [sl_e[4], sl_e[5], ea_b + s0 * inter * 4, eo_b + s0 * dim * 4, inter, dim, dim] + list(range(nt)))
+                    g.barrier()
+
+                t_cnts = [len(v) for v in tok_slots]
+                struct.pack_into(f"<{B}I", vf._tok_cnt_mv, 0, *t_cnts)
                 for tok, v in enumerate(tok_slots):
-                    for sl_i in v:
-                        g.launch("k_add_scaled", ((dim + 255) // 256, 1, 1), (256, 1, 1), [vf.sub[tok], vf.eo[sl_i], _fbits(1.0), dim]); g.barrier()
+                    if v: struct.pack_into(f"<{len(v)}I", vf._tok_map_mv, tok * 32, *v)
+                if m.world > 1:
+                    g.launch("k_reduce_tok_bf16", ((dim + 511) // 512, B, 1), (256, 1, 1),
+                             [vf.sub, vf.eo, vf.tok_map, vf.tok_cnt, vf.tx_bf16, dim])
+                    g.finish()
+                    m.link.exchange_raw(tx_ar, rx_ar)
+                else:
+                    for tok, v in enumerate(tok_slots):
+                        for sl_i in v:
+                            g.launch("k_add_scaled", ((dim + 255) // 256, 1, 1), (256, 1, 1), [vf.sub[tok], vf.eo[sl_i], _fbits(1.0), dim]); g.barrier()
 
             g.graph_launch(gr4)
             g.barrier()
 
-        # 3. Screened 6-bit lm_head for all B conversations!
+        # 3. Screened 6-bit lm_head for all B conversations (greedy runs fused k_argmax_batch)!
         g.graph_launch(gr_head)
+        if not any_sample and B not in vf._gr_head_greedy:
+            g.barrier()
+            g.launch("k_argmax_batch", (B, 1, 1), (256, 1, 1), [vf.logits, m.s_am_id, m.s_am_val, m.local_vocab])
         g.finish()
 
         # Advance each conversation's pos & tokens
@@ -2212,30 +2727,69 @@ class DS41ServeAdapter:
             m.dspark.feed_main(m.cap_h1[0], m.cap_h1[1], m.cap_h1[2], p_cur)
         return first_tok, turn_snap
 
-    def step_decode_dspark_batch(self, slot_ids, last_tokens, draft_k=3):
-        """TRUE 1-PASS Multi-conversation Batched DSpark for B = 1..16 simultaneous greedy conversations!"""
+    def prefill_slots_batch(self, items):
+        """Chunk-packed multi-request prefill: items = [(sid, seq_toks, pos0, is_final, req), ...], sum(len) <= 64."""
+        self._flush_active()
+        m = self.m
+        use_ds = self.dspark_enabled and m.dspark is not None and m.dspark.loaded
+        slots = []; sids = []; seqs = []; pos0s = []; finals = []; reqs = []
+        for sid, seq_toks, pos0, is_fin, req in items:
+            if req.seed is not None and req.req_id not in self._rngs:
+                self._rngs[req.req_id] = np.random.default_rng(int(req.seed))
+            sids.append(sid); slots.append(self.slots[sid])
+            seqs.append(list(seq_toks)); pos0s.append(int(pos0))
+            finals.append(1 if is_fin else 0); reqs.append(req)
+        need_head = any(finals)
+        any_sample = need_head and any(r.temperature > 0.0 for r, f in zip(reqs, finals) if f)
+        M = len(items)
+        if m.world > 1:
+            from model import CMD_SRV_PREFILL_PACK
+            lens = [len(s) for s in seqs]
+            flat = [t for s in seqs for t in s]
+            m.link.send_cmd(
+                CMD_SRV_PREFILL_PACK,
+                f"<BBBB{M}B{M}I{M}H{M}B{len(flat)}i",
+                M, 1 if any_sample else 0, 1 if use_ds else 0, 1 if need_head else 0,
+                *sids, *pos0s, *lens, *finals, *flat,
+            )
+        return self.batch_runner.prefill_pack_medium(
+            slots, seqs, pos0s, finals=finals, any_sample=any_sample,
+            use_ds=use_ds, need_head=need_head, reqs=reqs, rngs=self._rngs,
+        )
+
+    def step_decode_dspark_batch(self, slot_ids, last_tokens, draft_k=3, reqs=None):
+        """TRUE 1-PASS Multi-conversation Batched DSpark (B=2..32 greedy, B=2..8 stochastic T>0 exact Leviathan!)."""
         self._flush_active()
         m = self.m
         B = len(slot_ids)
-        if not self.dspark_enabled or m.dspark is None or not m.dspark.loaded or B > 16:
+        do_samp = (reqs is not None and any(r.temperature > 0.0 for r in reqs))
+        max_b_ds = 8 if do_samp else 32
+        if not self.dspark_enabled or m.dspark is None or not m.dspark.loaded or B > max_b_ds:
             return None
         slots = [self.slots[sid] for sid in slot_ids]
         if any(not sl.ds_win_kv for sl in slots):
             return None
         dk = min(draft_k, max(1, (64 // B) - 1))
-        # Lookup is computed ONCE on the leader (longest match over the context already present)
-        # and shipped with its match lengths, so both ranks run the same gate and the same verify.
-        lookup, mlens = self.batch_runner.compute_lookup(slots, last_tokens)
+        lookup, mlens = (None, None) if do_samp else self.batch_runner.compute_lookup(slots, last_tokens)
+        temps = [float(r.temperature) for r in reqs] if do_samp else None
+        top_ps = [float(r.top_p) for r in reqs] if do_samp else None
+        top_ks = [int(r.top_k) for r in reqs] if do_samp else None
+        rngs = [self._rngs.get(r.req_id) for r in reqs] if do_samp else None
         if m.world > 1:
             from model import CMD_SRV_DSPARK_BATCH
             lk = [x[:255] for x in lookup] if lookup is not None else [[] for _ in range(B)]
             ml = [min(255, int(x)) for x in mlens] if mlens is not None else [0] * B
             lens = [len(x) for x in lk]
             flat = [t for x in lk for t in x]
-            m.link.send_cmd(CMD_SRV_DSPARK_BATCH, f"<BB{B}B{B}i{B}B{B}B{len(flat)}i",
-                            B, dk, *slot_ids, *last_tokens, *lens, *ml, *flat)
+            if do_samp:
+                m.link.send_cmd(CMD_SRV_DSPARK_BATCH, f"<BBB{B}B{B}i{B}B{B}B{len(flat)}i{B}f{B}f{B}i",
+                                B, dk, 1, *slot_ids, *last_tokens, *lens, *ml, *flat, *temps, *top_ps, *top_ks)
+            else:
+                m.link.send_cmd(CMD_SRV_DSPARK_BATCH, f"<BBB{B}B{B}i{B}B{B}B{len(flat)}i",
+                                B, dk, 0, *slot_ids, *last_tokens, *lens, *ml, *flat)
         return self.batch_runner.step_dspark_batch(slots, last_tokens, draft_k=dk,
-                                                   lookup=lookup, lookup_mlen=mlens)
+                                                   lookup=lookup, lookup_mlen=mlens,
+                                                   temps=temps, top_ps=top_ps, top_ks=top_ks, rngs=rngs)
 
     def step_speculative(self, sid, req):
         """B == 1 fast path: 1 DSpark + SpecPilot + Verify(K) burst (35-41 tok/s!)."""
@@ -2449,8 +3003,10 @@ class DS41ServeAdapter:
                 m.link.send_cmd(CMD_SRV_BATCH_STEP, fmt, B, 1, *slot_ids, *token_ids, *pens, *ns, *flat_seen)
         logits_b = self.batch_runner.step_batch(slots, token_ids, any_sample=any_sample)
         if not any_sample:
-            return m.greedy_tokens_batch(logits_b, B)
-        # Mixed/sampled batch: sample each conversation with its own temperature / top_p / top_k / presence_penalty!
+            return m.greedy_tokens_from_am(B) if B <= 64 else m.greedy_tokens_batch(logits_b, B)
+        if all(r.presence_penalty == 0.0 for r in reqs):
+            return m.sample_tokens_batch(logits_b, reqs, self._rngs)
+        # Mixed/sampled batch with presence_penalty: sample each conversation individually!
         out = []
         for b, r in enumerate(reqs):
             rng = self._rngs.get(r.req_id)

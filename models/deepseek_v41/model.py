@@ -104,6 +104,7 @@ CMD_PREFILL_FULL = 23
 CMD_DSPARK_DRAFT_SAMP = 24
 CMD_READY = 25
 CMD_PREFILL_CONT = 26
+CMD_SRV_PREFILL_PACK = 27
 DEFAULT_WEIGHTS = os.environ.get("DS41_MODEL", os.path.expanduser("~/models/DeepSeek-V4.1-Flash-1214"))
 BUILD_DIR = os.path.join(ROOT, "build", "models", "deepseek_v41")
 
@@ -774,6 +775,7 @@ class DeepSeekV41:
         self._exp_last = {}
         self._exp_preloaded = set()
         self._unhit_queue = collections.OrderedDict()
+        self._cold_seen = collections.OrderedDict()
         self._step_touched = set()
         self._prev_step_touched = set()
         self._slot_ptrs = np.zeros((hp["n_layers"], hp["n_routed"], 6), dtype=np.uint64)
@@ -1600,10 +1602,13 @@ class DeepSeekV41:
                     self._pf_tmp_slots.append((*views, *(v.ctypes.data for v in views)))
         return self._pf_tmp_slots
 
-    def _fetch_experts_begin(self, L, eids, is_prefill=False, counts=None):
+    def _fetch_experts_begin(self, L, eids, is_prefill=False, counts=None, stream_max_cnt=0):
         """Split-phase fetch: resolves hits immediately and starts async NVMe reads for cold misses
         WITHOUT blocking, returning (slots, ready_flags, wait_state). When all eids are hits,
-        wait_state is None (0 overhead). Call _fetch_experts_wait(wait_state) before using miss slots."""
+        wait_state is None (0 overhead). Call _fetch_experts_wait(wait_state) before using miss slots.
+        When stream_max_cnt > 0 on a full decode cache with no untouched preloaded slots left,
+        low-multiplicity cold tail misses (cnt <= stream_max_cnt) stream through the 32-slot scratch
+        ring instead of evicting hot multi-conversation experts (100% lossless anti-thrash)."""
         out = [None] * len(eids)
         ready = [True] * len(eids)
         misses = []
@@ -1682,7 +1687,21 @@ class DeepSeekV41:
                 else:
                     self._read_unique.add(key)
                 ready[i] = False
-                if is_prefill and eid not in admit_set and self._cache_is_full():
+                cnt = int(counts[i]) if (counts is not None and i < len(counts)) else 0
+                stream_cold = (is_prefill and eid not in admit_set and self._cache_is_full())
+                if (not stream_cold and not is_prefill and stream_max_cnt > 0
+                        and self._cache_is_full() and not self._unhit_queue
+                        and (cnt if cnt > 0 else 1) <= stream_max_cnt):
+                    # 2-hit ghost filter: 1st sighting streams via scratch (blocks 1-off noise thrashing),
+                    # 2nd sighting promotes into exp_cache (instant adaptation on domain shifts!).
+                    if key in self._cold_seen:
+                        self._cold_seen.pop(key, None)
+                    else:
+                        self._cold_seen[key] = None
+                        if len(self._cold_seen) > 4096:
+                            self._cold_seen.popitem(last=False)
+                        stream_cold = True
+                if stream_cold:
                     if pf_tmp is None:
                         pf_tmp = self._get_pf_tmp_slots(32)
                     if pf_tmp_i < len(pf_tmp):
@@ -1693,7 +1712,6 @@ class DeepSeekV41:
                         continue
                 slot = self._acquire_expert_slot(pinned=pinned)
                 self.exp_cache[key] = slot
-                cnt = int(counts[i]) if (counts is not None and i < len(counts)) else 0
                 self._exp_freq[key] = min(64, 1 + cnt) if cnt > 0 else 1
                 out[i] = slot
                 misses.append((eid, slot))
@@ -1709,6 +1727,9 @@ class DeepSeekV41:
         miss_futs, pending, cached_misses = wait_state
         for f in miss_futs:
             f.result()
+        # Invalidate GPU GL2/GLK before Wave 2 reads newly CPU-written GTT expert slots (prevents stale evicted-slot lines!)
+        if miss_futs or pending:
+            self.gpu._open = False
         for L_m, eid_m, sl_m in cached_misses:
             if (L_m, eid_m) in self.exp_cache and (L_m, eid_m) not in self._pf_keys:
                 self._slot_ptrs[L_m, eid_m] = (sl_m[6], sl_m[7], sl_m[8], sl_m[9], sl_m[10], sl_m[11])
@@ -2241,6 +2262,25 @@ class DeepSeekV41:
         pv, pid = float(self._am_rx[0, 0]), int(self._am_rx[0, 1])
         return gid if (lv > pv or (lv == pv and gid < pid)) else pid
 
+    def greedy_tokens_from_am(self, K):
+        """Read pre-computed s_am_id[:K] / s_am_val[:K] after a graph that already ran k_argmax_batch + g.finish()."""
+        if K <= 0:
+            return []
+        lids = self.s_am_id[:K]; lvals = self.s_am_val[:K]
+        if self.world == 1:
+            return [self.vocab_start + int(lids[t]) for t in range(K)]
+        for t in range(K):
+            self._am_tx[t, 0] = float(lvals[t])
+            self._am_tx[t, 1] = float(self.vocab_start + int(lids[t]))
+        nb = K * 16
+        self.link.exchange_raw(self._am_tx_mv[:nb], self._am_rx_mv[:nb])
+        out = []
+        for t in range(K):
+            lv, gid = float(self._am_tx[t, 0]), int(self._am_tx[t, 1])
+            pv, pid = float(self._am_rx[t, 0]), int(self._am_rx[t, 1])
+            out.append(gid if (lv > pv or (lv == pv and gid < pid)) else pid)
+        return out
+
     def greedy_tokens_batch(self, logits_k, K):
         """1-shot GPU batched argmax + single 16*K-byte exchange_raw() for ALL K tokens (6x fewer RTTs, 0 CPU scan!)."""
         if K <= 0:
@@ -2577,6 +2617,60 @@ class DeepSeekV41:
         r = rng if rng is not None else np.random
         return int(r.choice(gids, p=p))
 
+    def _pack_topk_many(self, logits_b, B, k_cap=256, delta=16.0):
+        """Pack top-k_cap (vals, gids) for B rows (any B>=1) using batched k_top_filter_batch in chunks of 8."""
+        tx = np.empty((B, k_cap * 2), dtype=np.float64)
+        for off in range(0, B, 8):
+            ck = min(8, B - off)
+            tx[off:off + ck] = self._gpu_pack_topk_rows(logits_b[off:off + ck], ck, k_cap=k_cap, delta=delta)
+        return tx
+
+    def sample_tokens_batch(self, logits_b, reqs, rngs):
+        """1-exchange batched distributed sampling for B requests with presence_penalty == 0."""
+        B = len(reqs)
+        k_cap = 256
+        max_t = max((float(r.temperature) for r in reqs), default=1.0)
+        delta = 14.0 * max(1.0, max_t)
+        tx = self._pack_topk_many(logits_b, B, k_cap=k_cap, delta=delta)
+        if self.world > 1:
+            rx = np.empty_like(tx)
+            self.link.exchange_raw(memoryview(tx).cast("B"), memoryview(rx).cast("B"))
+        else:
+            rx = None
+        out = []
+        for b, r in enumerate(reqs):
+            if rx is not None:
+                vals = np.concatenate([tx[b, :k_cap], rx[b, :k_cap]])
+                gids = np.concatenate([tx[b, k_cap:], rx[b, k_cap:]]).astype(np.int64)
+            else:
+                vals = tx[b, :k_cap]
+                gids = tx[b, k_cap:].astype(np.int64)
+            order = np.lexsort((gids, -vals))
+            vals = vals[order]; gids = gids[order]
+            temp = float(r.temperature)
+            if temp <= 0.0:
+                out.append(int(gids[0])); continue
+            if r.top_k > 0:
+                vals = vals[:r.top_k]; gids = gids[:r.top_k]
+            valid = vals > -1e29
+            if np.any(valid):
+                vals = vals[valid]; gids = gids[valid]
+            p = np.exp((vals - vals[0]) / max(temp, 1e-5))
+            p /= np.sum(p)
+            if 0.0 < r.top_p < 1.0:
+                cdf = np.cumsum(p)
+                cut = min(int(np.searchsorted(cdf, r.top_p)) + 1, len(p))
+                p = p[:cut]; gids = gids[:cut]; p /= np.sum(p)
+            rng = rngs.get(r.req_id) if rngs is not None else None
+            out.append(int((rng if rng is not None else np.random).choice(gids, p=p)))
+        return out
+
+    def _follower_sample_tokens_batch(self, logits_b, B):
+        """Follower counterpart for 1-exchange batched distributed sampling (all presence_penalty == 0)."""
+        tx = self._pack_topk_many(logits_b, B, k_cap=256, delta=20.0)
+        rx = np.empty_like(tx)
+        self.link.exchange_raw(memoryview(tx).cast("B"), memoryview(rx).cast("B"))
+
     def _follower_sample_exchange(self, local_logits, presence_penalty=0.0, seen_tokens=None):
         """Follower counterpart for CMD_STEP_FULL / mixed-batch distributed sampling (applies presence_penalty on Rank 1)."""
         k_cap = 256
@@ -2609,6 +2703,75 @@ class DeepSeekV41:
         )
         rx = np.empty_like(tx)
         self.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=902)
+
+    def verify_sample_from_packed(self, tx_sl, rx_sl, drafts, temperature=0.0, top_p=0.95, top_k=40,
+                                  rng=None, q_dists=None):
+        """Exact lossless Leviathan p/q rejection sampling on pre-exchanged top-256 (vals, gids) rows for one slot."""
+        k_cap = tx_sl.shape[1] // 2
+        r = rng if rng is not None else np.random
+
+        def _dist(i):
+            vals = tx_sl[i, :k_cap]
+            gids = tx_sl[i, k_cap:].astype(np.int64)
+            if rx_sl is not None:
+                vals = np.concatenate([vals, rx_sl[i, :k_cap]])
+                gids = np.concatenate([gids, rx_sl[i, k_cap:].astype(np.int64)])
+            order = np.lexsort((gids, -vals))
+            vals = vals[order]; gids = gids[order]
+            if temperature <= 0.0:
+                return gids[:1], np.array([1.0], dtype=np.float64)
+            if top_k > 0:
+                vals = vals[:top_k]; gids = gids[:top_k]
+            valid = vals > -1e29
+            if np.any(valid):
+                vals = vals[valid]; gids = gids[valid]
+            p = np.exp((vals - vals[0]) / max(temperature, 1e-5))
+            p /= np.sum(p)
+            if 0.0 < top_p < 1.0:
+                cdf = np.cumsum(p)
+                cut = min(int(np.searchsorted(cdf, top_p)) + 1, len(p))
+                p = p[:cut]; gids = gids[:cut]; p /= np.sum(p)
+            return gids, p
+
+        acc = 0
+        for i, d_tok in enumerate(drafts):
+            gids, p = _dist(i)
+            pos_m = np.flatnonzero(gids == d_tok)
+            p_d = float(p[pos_m[0]]) if len(pos_m) > 0 else 0.0
+            if temperature <= 0.0:
+                if int(gids[0]) == d_tok:
+                    acc += 1
+                    continue
+                return acc, int(gids[0])
+            if q_dists is not None and i < len(q_dists) and q_dists[i] is not None:
+                q_gids, q_p = q_dists[i]
+                q_map = dict(zip(q_gids.tolist(), q_p.tolist()))
+                q_d = q_map.get(d_tok, 0.0)
+                alpha = 1.0 if q_d <= 0.0 else min(1.0, p_d / q_d)
+                if r.random() < alpha:
+                    acc += 1
+                    continue
+                p_res = np.maximum(0.0, np.array([pv - q_map.get(gid, 0.0) for gid, pv in zip(gids.tolist(), p.tolist())], dtype=np.float64))
+                s_res = float(np.sum(p_res))
+                if s_res > 1e-12:
+                    p_res /= s_res
+                    nxt = int(r.choice(gids, p=p_res))
+                else:
+                    nxt = int(r.choice(gids, p=p))
+                return acc, nxt
+            if r.random() < p_d:
+                acc += 1
+                continue
+            p_res = p.copy()
+            if len(pos_m) > 0:
+                p_res[pos_m[0]] = 0.0
+            s_res = float(np.sum(p_res))
+            nxt = int(r.choice(gids, p=(p_res / s_res if s_res > 1e-12 else p)))
+            return acc, nxt
+        gids, p = _dist(len(drafts))
+        if temperature <= 0.0:
+            return acc, int(gids[0])
+        return acc, int(r.choice(gids, p=p))
 
     def verify_sample_speculative(self, logits_k, drafts, temperature=0.0, top_p=0.95, top_k=40,
                                   presence_penalty=0.0, seen_tokens=None, rng=None, q_dists=None):
@@ -3262,22 +3425,27 @@ class DeepSeekV41:
                 slots = [self._srv_slots[sid] for sid in sids]
                 self._dp_runner.step_dp(slots, tids, B_tot, B0)
             elif op == CMD_SRV_DSPARK_BATCH:
-                # Multi-conversation Batched DSpark (B = 1..16): leader-computed lookup drafts
-                # are appended after (sids, tids) as (lens[B], mlens[B], flat tokens).
-                B, draft_k = struct.unpack_from("<BB", payload, 0)
-                off = 2
+                # Multi-conversation Batched DSpark (B = 1..32 greedy, B = 2..8 stochastic T>0!).
+                B, draft_k, has_samp = struct.unpack_from("<BBB", payload, 0)
+                off = 3
                 sids = list(struct.unpack_from(f"<{B}B", payload, off)); off += B
                 tids = list(struct.unpack_from(f"<{B}i", payload, off)); off += 4 * B
                 lens = list(struct.unpack_from(f"<{B}B", payload, off)); off += B
                 mlens = list(struct.unpack_from(f"<{B}B", payload, off)); off += B
                 tot = sum(lens)
-                flat = list(struct.unpack_from(f"<{tot}i", payload, off)) if tot else []
+                flat = list(struct.unpack_from(f"<{tot}i", payload, off)) if tot else []; off += 4 * tot
                 lookup = []; k = 0
                 for L in lens:
                     lookup.append(flat[k:k + L]); k += L
+                temps = top_ps = top_ks = None
+                if has_samp:
+                    temps = list(struct.unpack_from(f"<{B}f", payload, off)); off += 4 * B
+                    top_ps = list(struct.unpack_from(f"<{B}f", payload, off)); off += 4 * B
+                    top_ks = list(struct.unpack_from(f"<{B}i", payload, off)); off += 4 * B
                 slots = [self._srv_slots[sid] for sid in sids]
                 self._srv_batch.step_dspark_batch(slots, tids, draft_k=draft_k,
-                                                  lookup=lookup, lookup_mlen=mlens)
+                                                  lookup=lookup, lookup_mlen=mlens,
+                                                  temps=temps, top_ps=top_ps, top_ks=top_ks)
             elif op == CMD_SRV_BATCH_STEP:
                 B, any_s = struct.unpack_from("<BB", payload, 0)
                 off = 2
@@ -3295,10 +3463,30 @@ class DeepSeekV41:
                 slots = [self._srv_slots[sid] for sid in sids]
                 lg_b = self._srv_batch.step_batch(slots, tids, any_sample=bool(any_s))
                 if not any_s:
-                    self.greedy_tokens_batch(lg_b, B)
+                    if B <= 64:
+                        self.greedy_tokens_from_am(B)
+                    else:
+                        self.greedy_tokens_batch(lg_b, B)
+                elif all(p == 0.0 for p in pens):
+                    self._follower_sample_tokens_batch(lg_b, B)
                 else:
                     for b in range(B):
                         self._follower_sample_exchange(lg_b[b], presence_penalty=pens[b], seen_tokens=seens[b])
+            elif op == CMD_SRV_PREFILL_PACK:
+                M, any_s, use_ds, need_head = struct.unpack_from("<BBBB", payload, 0)
+                off = 4
+                sids = list(struct.unpack_from(f"<{M}B", payload, off)); off += M
+                pos0s = list(struct.unpack_from(f"<{M}I", payload, off)); off += 4 * M
+                lens = list(struct.unpack_from(f"<{M}H", payload, off)); off += 2 * M
+                finals = list(struct.unpack_from(f"<{M}B", payload, off)); off += M
+                tot = sum(lens)
+                flat = list(struct.unpack_from(f"<{tot}i", payload, off)) if tot else []
+                seqs = []; k = 0
+                for L in lens:
+                    seqs.append(flat[k:k + L]); k += L
+                slots = [self._srv_slots[sid] for sid in sids]
+                self._srv_batch.prefill_pack_medium(slots, seqs, pos0s, finals=finals,
+                                                    any_sample=bool(any_s), use_ds=bool(use_ds), need_head=bool(need_head))
 
     # ---- single-projection micro-benchmark -----------------------------------------------
     def f8_kernel(self, k, ntok=1):

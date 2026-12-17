@@ -327,7 +327,8 @@ class ContinuousScheduler:
         return isinstance(e, (BrokenPipeError, ConnectionResetError, EOFError)) or "athena_dist:" in str(e)
 
     def _admit_waiting(self):
-        """Admit waiting requests into free GPU KV slots (prefix-cache aware with anti-starvation)."""
+        """Admit waiting requests into free GPU KV slots (prefix-cache aware + prompt-packed multi-request prefill!)."""
+        staged = []  # [(req, sid, matched_len)]
         while self._free_slots:
             with self._lock:
                 if not self._waiting:
@@ -358,7 +359,6 @@ class ContinuousScheduler:
             sid = self._free_slots.pop(0)
             req.slot_id = sid
             try:
-                t0 = time.perf_counter()
                 with self._lock:
                     snap, matched_len = self.prefix_cache.match_longest(req.prompt_ids)
                 if snap is not None and matched_len > 0:
@@ -366,33 +366,112 @@ class ContinuousScheduler:
                 else:
                     self.adapter.clear_slot(sid)
                     matched_len = 0
+                staged.append((req, sid, matched_len))
+            except Exception as e:
+                cleanup = getattr(self.adapter, "cleanup_request", None)
+                if cleanup is not None:
+                    cleanup(req.req_id)
+                self._free_slots.append(sid)
+                req.out_q.put({"type": "error", "error": str(e)})
+                if self._is_fatal_dist_err(e):
+                    self._stop = True
+                    break
 
+        if not staged:
+            return
+
+        def _finish_admit(req, first_tok, matched_len, pf_ms, turn_snap=None):
+            req.prefill_ms = pf_ms
+            req.cached_tokens = matched_len
+            req.next_tok = first_tok
+            req.t_decode0 = time.perf_counter()
+            m_obj = getattr(self.adapter, "m", None)
+            req._h0 = getattr(m_obj, "exp_hits", 0) if m_obj is not None else 0
+            req._m0 = getattr(m_obj, "exp_misses", 0) if m_obj is not None else 0
+            req._spec_used = False
+            if turn_snap is not None:
+                with self._lock:
+                    self.prefix_cache.put(turn_snap[0], turn_snap[1])
+            req.out_q.put({
+                "type": "meta", "prompt_tokens": len(req.prompt_ids),
+                "cached_tokens": matched_len, "prefill_ms": req.prefill_ms,
+            })
+            if req.max_tokens <= 0:
+                req.finish_reason = "length"
+                req.done = True
+                self._retire(req)
+            else:
+                with self._lock:
+                    self._active.append(req)
+
+        # Chunk-packed batched prefill when >= 2 waiting requests arrive together (packs ANY prompt lengths into 64-tok passes!)
+        can_pack = hasattr(self.adapter, "prefill_slots_batch") and len(staged) >= 2
+        pack_elig = []
+        single_list = []
+        for req, sid, ml in staged:
+            rem_len = len(req.prompt_ids) - ml
+            if can_pack and 2 <= rem_len <= 128 and req.presence_penalty == 0.0:
+                pack_elig.append([req, sid, ml, ml, len(req.prompt_ids), time.perf_counter()])
+            else:
+                single_list.append((req, sid, ml))
+        if len(pack_elig) < 2:
+            single_list.extend((e[0], e[1], e[2]) for e in pack_elig)
+            pack_elig = []
+
+        # Stream pack_elig in full 64-token micro-batches (<= 32 tok/prompt when >=2 remain -> every pass packs 2+ prompts!)
+        while pack_elig:
+            chunk_idx = []
+            items = []
+            tok_sum = 0
+            cap_per = 32 if len(pack_elig) >= 2 else 64
+            for ei, ent in enumerate(pack_elig):
+                if tok_sum >= 64:
+                    break
+                r, s, ml, cur_p, end_p, _t0 = ent
+                rem = end_p - cur_p
+                take = min(rem, 64 - tok_sum, cap_per)
+                if take <= 0:
+                    continue
+                is_fin = (cur_p + take == end_p)
+                items.append((s, r.prompt_ids[cur_p:cur_p + take], cur_p, is_fin, r))
+                chunk_idx.append((ei, take, is_fin))
+                tok_sum += take
+            if tok_sum < 2:
+                # 1-token tail left over -> finish via single_list
+                for ent in pack_elig:
+                    single_list.append((ent[0], ent[1], ent[3]))
+                break
+            try:
+                fin_map = self.adapter.prefill_slots_batch(items)
+                now_t = time.perf_counter()
+                done_e = set()
+                for ci, (ei, take, is_fin) in enumerate(chunk_idx):
+                    ent = pack_elig[ei]
+                    ent[3] += take
+                    if is_fin:
+                        done_e.add(ei)
+                        pf_ms = (now_t - ent[5]) * 1e3
+                        _finish_admit(ent[0], fin_map[ci], ent[2], pf_ms, turn_snap=None)
+                if done_e:
+                    pack_elig = [ent for ei, ent in enumerate(pack_elig) if ei not in done_e]
+            except Exception as e:
+                for ent in pack_elig:
+                    cleanup = getattr(self.adapter, "cleanup_request", None)
+                    if cleanup is not None:
+                        cleanup(ent[0].req_id)
+                    self._free_slots.append(ent[1])
+                    ent[0].out_q.put({"type": "error", "error": str(e)})
+                if self._is_fatal_dist_err(e):
+                    self._stop = True
+                    return
+                break
+
+        for req, sid, matched_len in single_list:
+            try:
+                t0 = time.perf_counter()
                 first_tok, turn_snap = self.adapter.prefill_slot(sid, req.prompt_ids, matched_len, req)
-                req.prefill_ms = (time.perf_counter() - t0) * 1e3
-                req.cached_tokens = matched_len
-                req.next_tok = first_tok
-                req.t_decode0 = time.perf_counter()
-                m_obj = getattr(self.adapter, "m", None)
-                req._h0 = getattr(m_obj, "exp_hits", 0) if m_obj is not None else 0
-                req._m0 = getattr(m_obj, "exp_misses", 0) if m_obj is not None else 0
-                req._spec_used = False
-
-                # Save turn-boundary snapshot (e.g. right before <think>) into RadixPrefixCache!
-                if turn_snap is not None:
-                    with self._lock:
-                        self.prefix_cache.put(turn_snap[0], turn_snap[1])
-
-                req.out_q.put({
-                    "type": "meta", "prompt_tokens": len(req.prompt_ids),
-                    "cached_tokens": matched_len, "prefill_ms": req.prefill_ms,
-                })
-                if req.max_tokens <= 0:
-                    req.finish_reason = "length"
-                    req.done = True
-                    self._retire(req)
-                else:
-                    with self._lock:
-                        self._active.append(req)
+                pf_ms = (time.perf_counter() - t0) * 1e3
+                _finish_admit(req, first_tok, matched_len, pf_ms, turn_snap=turn_snap)
             except Exception as e:
                 cleanup = getattr(self.adapter, "cleanup_request", None)
                 if cleanup is not None:
@@ -478,17 +557,18 @@ class ContinuousScheduler:
                         self._retire(req, errored=errored)
                     continue
 
-                # ---- B >= 2: TRUE CONTINUOUS BATCHING (+ 1-Pass Batched DSpark for B = 2..16!) ----
+                # ---- B >= 2: TRUE CONTINUOUS BATCHING (+ 1-Pass Batched DSpark for B = 2..32 greedy, 2..8 T>0!) ----
                 cur_batch = list(self._active)
                 slot_ids = [r.slot_id for r in cur_batch]
                 in_toks = [r.next_tok for r in cur_batch]
+                all_greedy = all(r.temperature <= 0.0 for r in cur_batch)
+                max_b_spec = 32 if all_greedy else 8
                 can_batch_spec = (
                     self.use_speculative
-                    and 2 <= len(cur_batch) <= 16
+                    and 2 <= len(cur_batch) <= max_b_spec
                     and hasattr(self.adapter, "step_decode_dspark_batch")
                     and all(
-                        r.temperature <= 0.0
-                        and r.presence_penalty == 0.0
+                        r.presence_penalty == 0.0
                         and not r.stop_strs
                         and (r.max_tokens - len(r.gen_ids)) >= max_step_toks
                         and (len(r.prompt_ids) + len(r.gen_ids)) < max_seq - max_step_toks - 2
@@ -500,8 +580,10 @@ class ContinuousScheduler:
                     acc_lists = None
                     if can_batch_spec:
                         nb = len(cur_batch)
-                        dk_cur = 3 if nb == 2 else (3 if nb <= 4 else 2)
-                        acc_lists = self.adapter.step_decode_dspark_batch(slot_ids, in_toks, draft_k=dk_cur)
+                        dk_cur = 4 if (nb == 2 and all_greedy) else (3 if nb <= 4 else (2 if nb <= 12 else 1))
+                        acc_lists = self.adapter.step_decode_dspark_batch(
+                            slot_ids, in_toks, draft_k=dk_cur, reqs=(None if all_greedy else cur_batch)
+                        )
                     if acc_lists is not None:
                         for r, t0_in, acc in zip(cur_batch, in_toks, acc_lists):
                             try:
