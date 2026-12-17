@@ -2285,18 +2285,23 @@ class DS41ServeAdapter:
                 pcum_cfg = float(os.environ.get("ATHENA_DSPARK_PCUM", "0.12"))
                 val_u = struct.unpack("<I", struct.pack("<f", -pcum_cfg))[0]
                 pcum_f32 = -struct.unpack("<f", struct.pack("<I", val_u))[0]
+                rem_cap = max(0, req.max_tokens - len(req.gen_ids) - 1)
+                eff_max_k = min(max_k, rem_cap)
+                pg_bytes, pg_tuple = pilot.export_gate()
                 if req.temperature > 0.0:
                     d_seed = int(rng.integers(0, (1 << 63) - 1)) if rng is not None else int(np.random.randint(0, (1 << 63) - 1))
                     if m.world > 1:
-                        m.link.send_cmd(CMD_DSPARK_DRAFT_SAMP, "<iiIiffiQ", nxt, m.pos - 1, val_u, max_k, float(req.temperature), float(req.top_p), int(req.top_k), d_seed)
+                        m.link.send_cmd(CMD_DSPARK_DRAFT_SAMP, "<iiIiffiQ32f", nxt, m.pos - 1, val_u, eff_max_k, float(req.temperature), float(req.top_p), int(req.top_k), d_seed, *pg_tuple)
                     drafts, confs, q_dists = m.dspark.draft(
-                        nxt, m.pos - 1, pmin=0.0, max_k=max_k, pcum=pcum_f32,
+                        nxt, m.pos - 1, pmin=0.0, max_k=eff_max_k, pcum=pcum_f32,
                         temperature=req.temperature, top_p=req.top_p, top_k=req.top_k, draft_seed=d_seed, return_q=True,
+                        pilot_gate=pg_tuple,
                     )
                 else:
-                    if m.world > 1: m.link.send_cmd(CMD_DSPARK_DRAFT, "<iiIi", nxt, m.pos - 1, val_u, max_k)
-                    drafts, confs = m.dspark.draft(nxt, m.pos - 1, pmin=0.0, max_k=max_k, pcum=pcum_f32, return_confs=True)
+                    if m.world > 1: m.link.send_cmd(CMD_DSPARK_DRAFT, "<iiIi32f", nxt, m.pos - 1, val_u, eff_max_k, *pg_tuple)
+                    drafts, confs = m.dspark.draft(nxt, m.pos - 1, pmin=0.0, max_k=eff_max_k, pcum=pcum_f32, return_confs=True, pilot_gate=pg_tuple)
                 pilot.observe_draft((time.perf_counter() - s0) * 1e3)
+        n_gen_drafts = len(drafts)
         rem_toks = max(0, req.max_tokens - len(req.gen_ids) - 1)
         k_use = min(len(drafts) if take_lk else pilot.choose_k(confs), rem_toks) if drafts else 0
         drafts = drafts[:k_use]; confs = confs[:k_use]
@@ -2320,8 +2325,13 @@ class DS41ServeAdapter:
                 pred = m.greedy_token(m.step(nxt))
             pilot.observe_step((time.perf_counter() - s1) * 1e3, had_miss=(m.exp_misses > _m0))
             if m.world > 1: m.link.send_cmd(CMD_DSPARK_FEED, "<iii", 0, 0, pos0)
-            m.dspark.feed_main(m.cap_h1[0], m.cap_h1[1], m.cap_h1[2], pos0)
+            m.dspark.feed_main(m.cap_h1[0], m.cap_h1[1], m.cap_h1[2], pos0, sync=False)
             m._kv_tokens.append(nxt)
+            st = getattr(m, "_spec_kstats", None)
+            if st is None:
+                st = [[0, 0] for _ in range(8)]
+                m._spec_kstats = st
+            st[1][0] += 1; st[1][1] += 1
             return [nxt], pred
 
         seq = [nxt] + drafts; K = len(seq)
@@ -2350,6 +2360,19 @@ class DS41ServeAdapter:
         sl._gate.update(src, len(drafts), acc + 1)
         if not take_lk:
             pilot.observe_verify(K, ver_ms, confs, acc, had_miss=(m.exp_misses > _m0))
+            if os.environ.get("ATHENA_DS_DIAG") == "1":
+                diag_items = []
+                for bi in range(len(drafts)):
+                    qt = -1.0; qm = -1.0
+                    if q_dists is not None and bi < len(q_dists) and q_dists[bi] is not None:
+                        qg, qp = q_dists[bi]
+                        qm = float(qp[0]) if len(qp) > 0 else 0.0
+                        pm = np.flatnonzero(qg == drafts[bi])
+                        qt = float(qp[pm[0]]) if len(pm) > 0 else 0.0
+                    diag_items.append(f"{bi}:{confs[bi]:.3f}:{qt:.3f}:{qm:.3f}:{1 if bi < acc else 0}")
+                    if bi == acc:
+                        break
+                print(f"DS_DIAG n_gen={n_gen_drafts} k_use={len(drafts)} acc={acc} ver={ver_ms:.1f} dr={pilot.t_draft:.2f} | {' '.join(diag_items)}", file=sys.stderr, flush=True)
         em = seq[:acc + 1]
         cut_n = len(em)
         for ei, tk in enumerate(em):

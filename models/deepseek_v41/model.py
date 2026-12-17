@@ -2461,6 +2461,69 @@ class DeepSeekV41:
                 tx[i, k_cap:k_cap + k] = (idx + v0).astype(np.float64); tx[i, k_cap + k:] = 0.0
         return tx
 
+    def _gpu_pack_topk_row_f32(self, logits_row, out_f32, k_cap=64, delta=6.5):
+        """Zero-alloc single-row GPU top-k packer for DSpark draft sampling (f32 vals + i32 gids -> 512 B @ k_cap=64!)."""
+        v0 = self.vocab_start
+        use_gpu = ("k_top_filter_batch" in self.gpu.kt)
+        ok = False
+        if use_gpu:
+            self.gpu.launch(
+                "k_top_filter_batch", (1, 1, 1), (256, 1, 1),
+                [logits_row, self._tf_val[0], self._tf_id[0], self._tf_cnt[0], self.local_vocab, _fbits(float(delta))],
+            )
+            self.gpu.finish()
+            rc = self._tf_cnt[0]
+            mx_c = int(np.max(rc)); tot_c = int(np.sum(rc))
+            ok = (mx_c <= 64 and tot_c > 0)
+            if not ok and mx_c > 64:
+                lo_d, hi_d = 0.0, float(delta)
+                for _ in range(4):
+                    d_try = 0.5 * (lo_d + hi_d)
+                    self.gpu.launch(
+                        "k_top_filter_batch", (1, 1, 1), (256, 1, 1),
+                        [logits_row, self._tf_val[0], self._tf_id[0], self._tf_cnt[0], self.local_vocab, _fbits(d_try)],
+                    )
+                    self.gpu.finish()
+                    rc = self._tf_cnt[0]
+                    mx_c = int(np.max(rc)); tot_c = int(np.sum(rc))
+                    if mx_c <= 64 and tot_c >= k_cap:
+                        ok = True
+                        break
+                    if mx_c > 64:
+                        hi_d = d_try
+                    else:
+                        lo_d = d_try
+        out_v = out_f32[:k_cap]
+        out_i = out_f32[k_cap:2 * k_cap].view(np.int32)
+        if ok:
+            self._topk_gpu_cnt = getattr(self, "_topk_gpu_cnt", 0) + 1
+            rv = self._tf_val[0]; ri = self._tf_id[0]
+            vals_l = []; ids_l = []
+            for w in range(8):
+                c = int(rc[w])
+                if c > 0:
+                    b = w * 64
+                    vals_l.append(rv[b:b + c])
+                    ids_l.append(ri[b:b + c])
+            vv = np.concatenate(vals_l) if len(vals_l) > 1 else vals_l[0]
+            ii = np.concatenate(ids_l) if len(ids_l) > 1 else ids_l[0]
+            if len(vv) > k_cap:
+                sel = np.argpartition(-vv, k_cap - 1)[:k_cap]
+                vv = vv[sel]; ii = ii[sel]
+            k = len(vv)
+            out_v[:k] = vv
+            if k < k_cap: out_v[k:] = -1e30
+            out_i[:k] = ii.astype(np.int32) + v0
+            if k < k_cap: out_i[k:] = 0
+        else:
+            self._topk_fb_cnt = getattr(self, "_topk_fb_cnt", 0) + 1
+            k = min(k_cap, len(logits_row))
+            idx = np.argpartition(-logits_row, k - 1)[:k] if k < len(logits_row) else np.arange(len(logits_row), dtype=np.int32)
+            out_v[:k] = logits_row[idx]
+            if k < k_cap: out_v[k:] = -1e30
+            out_i[:k] = idx.astype(np.int32) + v0
+            if k < k_cap: out_i[k:] = 0
+
     def sample_token(self, local_logits, temperature=0.0, top_p=0.95, top_k=40,
                      presence_penalty=0.0, seen_tokens=None, rng=None, force_exchange=False):
         """Exact distributed greedy or top-k/top-p/temperature/presence-penalty sampling across both machines."""
@@ -3092,19 +3155,31 @@ class DeepSeekV41:
             elif op == CMD_DSPARK_FEED:
                 src_mode, idx_pos, abs_pos = struct.unpack('<iii', payload)
                 if src_mode == 0:
-                    self.dspark.feed_main(self.cap_h1[0], self.cap_h1[1], self.cap_h1[2], abs_pos)
+                    self.dspark.feed_main(self.cap_h1[0], self.cap_h1[1], self.cap_h1[2], abs_pos, sync=False)
                 else:
-                    self.dspark.feed_main(self._vf_runner.cap_h[0][idx_pos], self._vf_runner.cap_h[1][idx_pos], self._vf_runner.cap_h[2][idx_pos], abs_pos)
+                    self.dspark.feed_main(self._vf_runner.cap_h[0][idx_pos], self._vf_runner.cap_h[1][idx_pos], self._vf_runner.cap_h[2][idx_pos], abs_pos, sync=False)
             elif op == CMD_DSPARK_DRAFT:
-                anchor, abs_pos, pmin_u, max_k = struct.unpack('<iiIi', payload)
+                if len(payload) == 16 + 128:
+                    vals = struct.unpack('<iiIi32f', payload)
+                    anchor, abs_pos, pmin_u, max_k = vals[:4]
+                    pg = vals[4:]
+                else:
+                    anchor, abs_pos, pmin_u, max_k = struct.unpack('<iiIi', payload)
+                    pg = None
                 pmin = struct.unpack('<f', struct.pack('<I', pmin_u))[0]
-                self.dspark.draft(anchor, abs_pos, pmin=max(0.0, pmin), max_k=max_k, pcum=-pmin if pmin < 0.0 else 0.0)
+                self.dspark.draft(anchor, abs_pos, pmin=max(0.0, pmin), max_k=max_k, pcum=-pmin if pmin < 0.0 else 0.0, pilot_gate=pg)
             elif op == CMD_DSPARK_DRAFT_SAMP:
-                anchor, abs_pos, pmin_u, max_k, temp, top_p, top_k, d_seed = struct.unpack('<iiIiffiQ', payload)
+                if len(payload) == 36 + 128:
+                    vals = struct.unpack('<iiIiffiQ32f', payload)
+                    anchor, abs_pos, pmin_u, max_k, temp, top_p, top_k, d_seed = vals[:8]
+                    pg = vals[8:]
+                else:
+                    anchor, abs_pos, pmin_u, max_k, temp, top_p, top_k, d_seed = struct.unpack('<iiIiffiQ', payload)
+                    pg = None
                 pmin = struct.unpack('<f', struct.pack('<I', pmin_u))[0]
                 self.dspark.draft(
                     anchor, abs_pos, pmin=max(0.0, pmin), max_k=max_k, pcum=-pmin if pmin < 0.0 else 0.0,
-                    temperature=temp, top_p=top_p, top_k=top_k, draft_seed=d_seed,
+                    temperature=temp, top_p=top_p, top_k=top_k, draft_seed=d_seed, pilot_gate=pg,
                 )
             elif op == CMD_DSPARK_FEED_K:
                 k_acc, pos0 = struct.unpack('<ii', payload)

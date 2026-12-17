@@ -115,12 +115,19 @@ class DSparkDrafter:
         g.finish()
         del mk_bf16
 
-        # Quantize local slice of head.weight into 4-bit on GPU in ~4.8 ms (177 MB vs 691 MB BF16 -> 1.16 ms draft head!)
-        self.head_i4 = g.alloc((m.local_vocab, dim // 2), np.uint8, MEM_CACHED)
-        self.head_sc4 = g.alloc(m.local_vocab, np.float32, MEM_CACHED)
-        g.launch("k_quant_head_i4", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
-                 [m.head_w, self.head_i4, self.head_sc4, m.local_vocab, dim])
-        g.finish()
+        # Quantize local slice of head.weight into 4-bit on GPU in ~4.8 ms (166 MB vs 691 MB BF16 -> 0.76 ms draft head!)
+        # Optional ATHENA_DSPARK_HEAD=i6 reuses m.head_i6 (248 MB, already in GPU RAM) for A/B acceptance testing.
+        self._head_mode = os.environ.get("ATHENA_DSPARK_HEAD", "i4").strip().lower()
+        if self._head_mode == "i6" and hasattr(m, "head_i6"):
+            self.head_i4 = None
+            self.head_sc4 = None
+        else:
+            self._head_mode = "i4"
+            self.head_i4 = g.alloc((m.local_vocab, dim // 2), np.uint8, MEM_CACHED)
+            self.head_sc4 = g.alloc(m.local_vocab, np.float32, MEM_CACHED)
+            g.launch("k_quant_head_i4", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
+                     [m.head_w, self.head_i4, self.head_sc4, m.local_vocab, dim])
+            g.finish()
 
         self.blocks = []
         for s in range(3):
@@ -212,6 +219,17 @@ class DSparkDrafter:
         self.s_mk_l = g.alloc(m.local_vocab, np.float32, MEM_CACHED)
         self.pos_buf = g.alloc(B, np.uint32, MEM_CACHED)
         self._pos_buf_mv = memoryview(self.pos_buf).cast("B")
+        self._fm_pos = g.alloc(6, np.uint32, MEM_CACHED)
+        self._fm_pos_mv = memoryview(self._fm_pos).cast("B")
+        self._fm_kv_ptrs = g.alloc((3, 6), np.uint64, MEM_CACHED)
+        for s_i, b in enumerate(self.blocks):
+            self._fm_kv_ptrs[s_i, :] = b["win_kv"].ctypes.data
+        self._gr_feed = {}
+        self._ds_kcap = max(32, min(256, int(os.environ.get("ATHENA_DSPARK_KCAP", "64"))))
+        self._ds_tx = np.empty(self._ds_kcap * 2, dtype=np.float32)
+        self._ds_rx = np.empty(self._ds_kcap * 2, dtype=np.float32)
+        self._ds_tx_mv = memoryview(self._ds_tx).cast("B")
+        self._ds_rx_mv = memoryview(self._ds_rx).cast("B")
         self._noise_emb_f32 = (m.embed_u16[self.noise_id].astype(np.uint32) << 16).view(np.float32)
         self._noise_h0 = np.broadcast_to(self._noise_emb_f32, (B - 1, hc, dim)).copy()
         self._last_n_win = -1
@@ -305,18 +323,63 @@ class DSparkDrafter:
         self._gr_pre = g.graph_end()
 
         g.graph_begin()
-        g.launch("k_head_i4_t5", ((m.local_vocab + 15) // 16, 1, 1), (128, 1, 1),
-                 [self.head_i4, self.head_sc4, self.xn, self.logits, m.local_vocab, dim])
+        if self._head_mode == "i6":
+            g.launch("k_head_i6_s1_t5", ((m.local_vocab + 7) // 8, 1, 1), (128, 1, 1),
+                     [m.head_i6, m.head_sc6, self.xn, self.logits, m.local_vocab, dim])
+        else:
+            g.launch("k_head_i4_t5", ((m.local_vocab + 15) // 16, 1, 1), (128, 1, 1),
+                     [self.head_i4, self.head_sc4, self.xn, self.logits, m.local_vocab, dim])
         self._gr_head = g.graph_end()
 
         self.loaded = True
-        print(f"[rank {R}/{W}] DSpark 3-layer drafter ready in {time.monotonic() - t0:.1f}s (4-bit GPU head + early-cut + PM4 graphs)", file=sys.stderr, flush=True)
+        print(f"[rank {R}/{W}] DSpark 3-layer drafter ready in {time.monotonic() - t0:.1f}s ({self._head_mode} GPU head + kcap={self._ds_kcap} + early-cut + PM4 graphs)", file=sys.stderr, flush=True)
 
     def reset(self):
         if not self.loaded: return
         for b in self.blocks: b["win_kv"].fill(0)
 
+    def _get_feed_graph(self, h37, h38, h39, K):
+        """Lazily record a 1-dispatch PM4 graph for feed_main_k(K=1..6) on fixed capture buffers."""
+        key = (h37.ctypes.data, h38.ctypes.data, h39.ctypes.data, K)
+        gr = self._gr_feed.get(key)
+        if gr is not None:
+            return gr
+        win = self.m.hp["window"]
+        if (win & (win - 1)) != 0 or len(self._gr_feed) >= 16:
+            return None
+        m, g, hp = self.m, self.g, self.m.hp
+        dim, hd = hp["dim"], hp["head_dim"]
+        eps_b = _fbits(hp["norm_eps"])
+        toks = list(range(K))
+        def fp8_k(wb, xb, yb):
+            w, rows, k = wb
+            g.launch(f"k_f8_{k}_n1t{K}r16", ((rows + 15) // 16, 1, 1), (32 * ((k + 511) // 512), 1, 1),
+                     [w, xb, yb, rows, k, k, rows] + toks)
+        ct, st = m.rope_win
+        g.graph_begin()
+        fp8_k(self.main_proj[0], h37, self.s_main)
+        fp8_k(self.main_proj[1], h38, self.s_tmp); g.barrier()
+        g.launch("k_add_scaled", ((K * dim + 255) // 256, 1, 1), (256, 1, 1), [self.s_main, self.s_tmp, _fbits(1.0), K * dim]); g.barrier()
+        fp8_k(self.main_proj[2], h39, self.s_tmp); g.barrier()
+        g.launch("k_add_scaled", ((K * dim + 255) // 256, 1, 1), (256, 1, 1), [self.s_main, self.s_tmp, _fbits(1.0), K * dim]); g.barrier()
+        g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.s_main, self.main_norm, self.s_tmp, dim, eps_b]); g.barrier()
+        for s_idx, b in enumerate(self.blocks):
+            fp8_k(b["wkv"], self.s_tmp, self.kv1); g.barrier()
+            g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.kv1, b["kv_norm"], self.kv1n, hd, eps_b]); g.barrier()
+            g.launch("k_rope_multi", (1, K, 1), (32, 1, 1), [self.kv1n, ct, st, 1, hd, hp["rope_dim"], self._fm_pos, 0]); g.barrier()
+            g.launch("k_copy_slot_multi", (2, K, 1), (256, 1, 1), [self.kv1n, self._fm_kv_ptrs[s_idx], self._fm_pos, win - 1, hd]); g.barrier()
+        gr = g.graph_end()
+        self._gr_feed[key] = gr
+        return gr
+
     def feed_main(self, h37, h38, h39, pos, sync=True):
+        gr = self._get_feed_graph(h37, h38, h39, 1)
+        if gr is not None:
+            struct.pack_into("<I", self._fm_pos_mv, 0, int(pos))
+            self.g.graph_launch(gr)
+            if sync: self.g.finish()
+            else: self.g._kick()
+            return
         m, g, hp = self.m, self.g, self.m.hp
         dim, hd, win = hp["dim"], hp["head_dim"], hp["window"]
         m._fp8(self.main_proj[0], h37, self.s_main[0])
@@ -337,13 +400,20 @@ class DSparkDrafter:
             g._kick()
 
     def feed_main_k(self, h37, h38, h39, K, pos0, sync=True):
-        """Batched K-token feed_main (1 pass for all K accepted tokens, proper barrier ordering!)."""
+        """Batched K-token feed_main (1-dispatch PM4 graph for K=1..6, zero CPU launch overhead!)."""
         if K == 1:
             return self.feed_main(h37[0], h38[0], h39[0], pos0, sync=sync)
         if K > 6:
             for off in range(0, K, 6):
                 ck = min(6, K - off)
                 self.feed_main_k(h37[off:off + ck], h38[off:off + ck], h39[off:off + ck], ck, pos0 + off, sync=(sync and off + ck >= K))
+            return
+        gr = self._get_feed_graph(h37, h38, h39, K)
+        if gr is not None:
+            struct.pack_into(f"<{K}I", self._fm_pos_mv, 0, *(int(pos0 + j) for j in range(K)))
+            self.g.graph_launch(gr)
+            if sync: self.g.finish()
+            else: self.g._kick()
             return
         m, g, hp = self.m, self.g, self.m.hp
         dim, hd, win = hp["dim"], hp["head_dim"], hp["window"]
@@ -371,8 +441,8 @@ class DSparkDrafter:
             g._kick()
 
     def draft(self, anchor_token, pos, pmin=0.4, max_k=5, pcum=0.0, return_confs=False,
-              temperature=0.0, top_p=1.0, top_k=0, draft_seed=0, return_q=False):
-        """Generate up to max_k drafts in ~5.5-6.5 ms using 4-bit draft head + early confidence cut + batched MoE/attn.
+              temperature=0.0, top_p=1.0, top_k=0, draft_seed=0, return_q=False, pilot_gate=None):
+        """Generate up to max_k drafts using 4-bit dot2+LDS draft head + early SpecPilot cut + batched MoE/attn.
         When temperature > 0.0, samples drafts from DSpark's temperature-scaled distribution q(x) in deterministic lockstep
         across both ranks so verify_sample_speculative performs full Leviathan p/q rejection sampling (100% lossless!)."""
         if not self.loaded or pos < 1:
@@ -515,16 +585,26 @@ class DSparkDrafter:
                 if _ds_prof: tp["moe"] += time.perf_counter() - _t0
             g.graph_launch(gr4); g.barrier()
 
-        # 1. Collapse + norm ONLY (0.05 ms!) -> check draft 0 confidence BEFORE running the 165 MB 4-bit head!
+        # 1. Collapse + norm ONLY (0.05 ms!) -> check draft 0 confidence & SpecPilot gate BEFORE running the draft head!
         if _ds_prof: _t0 = time.perf_counter()
         g.graph_launch(self._gr_pre); g.finish()
+        lim_k = min(B, max_k)
         pmin_head = pcum if pcum > 0.0 else min(pmin, 0.25)
         x_conf_dots = np.dot(np.array(self.x[:B], copy=True), self.conf_proj[:dim])
         mk0 = (self.mk_embed_u16[anchor_token].astype(np.uint32) << 16).view(np.float32)
         c0_l = float(x_conf_dots[0] + np.dot(self.conf_proj[dim:], mk0))
         c0 = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, c0_l))))
         if _ds_prof: tp["pre"] = time.perf_counter() - _t0
-        if pmin_head > 0.0 and c0 < pmin_head:
+        cut0 = (lim_k <= 0) or (pmin_head > 0.0 and c0 < pmin_head)
+        pg_pchain = 1.0; pg_exp = 1.0; pg_best = 0.0
+        if not cut0 and pilot_gate is not None:
+            pg_best = 1.0 / (pilot_gate[0] + pilot_gate[1])
+            can_imp, _, _, _ = SpecPilot.can_improve_from(
+                pilot_gate, 0, pg_pchain, pg_exp, pg_best, c0, lim_k
+            )
+            if not can_imp:
+                cut0 = True
+        if cut0:
             if _ds_prof and m.rank == 0:
                 print("DS_PROF(cut0):", " ".join(f"{k}={v*1e3:.2f}" for k, v in tp.items()), f"tot={sum(tp.values())*1e3:.2f}", file=sys.stderr, flush=True)
             if return_q: return ([], [], [])
@@ -539,63 +619,92 @@ class DSparkDrafter:
         g.barrier()
         if _ds_prof: g.finish(); tp["head"] = time.perf_counter() - _t0; _t0 = time.perf_counter()
 
-        # 3. Sequential confidence check (BEFORE mk_head_w!) + Markov bias + greedy or p/q sampled token!
+        # 3. Sequential confidence + SpecPilot gate (BEFORE mk_head_w!) + Markov bias + greedy or p/q sampled token!
         drafts = []; confs = []; q_dists = []
         prev_tok = anchor_token
         cum_p = 1.0
         do_samp = (temperature > 0.0)
         d_rng = np.random.default_rng(int(draft_seed)) if do_samp else None
-        k_cap = max(64, min(256, int(top_k))) if (do_samp and top_k > 0) else 256
+        k_cap = min(self._ds_kcap, max(32, int(top_k))) if (do_samp and top_k > 0) else self._ds_kcap
+        ds_nb = k_cap * 8
         # Narrower delta_q for 4-bit draft proposal q(x) avoids 64/wave overflow retries (target verify stays 100% exact!)
         delta_q = 6.5 * max(1.0, float(temperature)) if do_samp else 6.5
-        for bi in range(min(B, max_k)):
+        for bi in range(lim_k):
             if bi == 0:
                 conf = c0
-                cum_p *= conf
                 if pcum > 0.0:
-                    if cum_p < pcum: break
+                    if cum_p * conf < pcum: break
                 else:
                     if pmin_head > 0.0 and conf < pmin_head: break
             else:
                 mk_e = (self.mk_embed_u16[prev_tok].astype(np.uint32) << 16).view(np.float32)
                 conf_l = float(x_conf_dots[bi] + np.dot(self.conf_proj[dim:], mk_e))
                 conf = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, conf_l))))
-                cum_p *= conf
                 if pcum > 0.0:
-                    if cum_p < pcum: break
+                    if cum_p * conf < pcum: break
                 else:
                     if pmin > 0.0 and conf < pmin: break
+                if pilot_gate is not None:
+                    can_imp, _, _, _ = SpecPilot.can_improve_from(
+                        pilot_gate, bi, pg_pchain, pg_exp, pg_best, conf, lim_k
+                    )
+                    if not can_imp:
+                        break
                 self.s_mk_e[:] = mk_e
                 g.launch("k_mk_i4_add", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1), [self.mk_i4, self.mk_sc4, self.s_mk_e, self.logits[bi], m.local_vocab])
                 g.barrier()
             if not do_samp:
                 nxt = m.greedy_token(self.logits[bi])
                 q_dists.append(None)
+                eff_conf = conf
             else:
-                tx = m._gpu_pack_topk_rows(self.logits[bi], 1, k_cap=k_cap, delta=delta_q)[0]
+                m._gpu_pack_topk_row_f32(self.logits[bi], self._ds_tx, k_cap=k_cap, delta=delta_q)
+                tx_v = self._ds_tx[:k_cap]
+                tx_i = self._ds_tx[k_cap:2 * k_cap].view(np.int32)
                 if m.world > 1:
-                    rx = np.empty(k_cap * 2, dtype=np.float64)
-                    m.link.exchange_bytes(memoryview(tx).cast("B"), memoryview(rx).cast("B"), tag=905)
-                    vals = np.concatenate([tx[:k_cap], rx[:k_cap]])
-                    gids = np.concatenate([tx[k_cap:], rx[k_cap:]]).astype(np.int64)
+                    m.link.exchange_raw(self._ds_tx_mv[:ds_nb], self._ds_rx_mv[:ds_nb])
+                    rx_v = self._ds_rx[:k_cap]
+                    rx_i = self._ds_rx[k_cap:2 * k_cap].view(np.int32)
+                    m_tx = tx_v > -1e29; m_rx = rx_v > -1e29
+                    if np.any(m_tx) and np.any(m_rx):
+                        vals = np.concatenate([tx_v[m_tx], rx_v[m_rx]]).astype(np.float64)
+                        gids = np.concatenate([tx_i[m_tx], rx_i[m_rx]]).astype(np.int64)
+                    elif np.any(m_tx):
+                        vals = tx_v[m_tx].astype(np.float64); gids = tx_i[m_tx].astype(np.int64)
+                    elif np.any(m_rx):
+                        vals = rx_v[m_rx].astype(np.float64); gids = rx_i[m_rx].astype(np.int64)
+                    else:
+                        vals = np.concatenate([tx_v, rx_v]).astype(np.float64)
+                        gids = np.concatenate([tx_i, rx_i]).astype(np.int64)
                 else:
-                    vals = tx[:k_cap]; gids = tx[k_cap:].astype(np.int64)
+                    m_tx = tx_v > -1e29
+                    if np.any(m_tx):
+                        vals = tx_v[m_tx].astype(np.float64); gids = tx_i[m_tx].astype(np.int64)
+                    else:
+                        vals = tx_v.astype(np.float64); gids = tx_i.astype(np.int64)
                 order = np.lexsort((gids, -vals))
                 vals = vals[order]; gids = gids[order]
                 if top_k > 0:
                     vals = vals[:top_k]; gids = gids[:top_k]
-                valid = vals > -1e29
-                if np.any(valid):
-                    vals = vals[valid]; gids = gids[valid]
                 qp = np.exp((vals - vals[0]) / max(float(temperature), 1e-5))
                 qp /= np.sum(qp)
                 if 0.0 < top_p < 1.0:
                     cdf = np.cumsum(qp)
                     cut = min(int(np.searchsorted(cdf, top_p)) + 1, len(qp))
                     qp = qp[:cut]; gids = gids[:cut]; qp /= np.sum(qp)
-                nxt = int(d_rng.choice(gids, p=qp))
+                idx_ch = int(d_rng.choice(len(gids), p=qp))
+                nxt = int(gids[idx_ch])
+                q_tok = float(qp[idx_ch])
+                # At T>0, geometric mean of confidence_head and sampled token probability q(nxt)
+                # separates accepted top-samples (q_tok>=0.70 -> 84-93% acc) from doomed tail samples (q_tok<0.15 -> 17-23% acc).
+                eff_conf = math.sqrt(max(0.0, conf * q_tok))
                 q_dists.append((gids, qp))
-            drafts.append(nxt); confs.append(conf)
+            cum_p *= eff_conf
+            if pilot_gate is not None:
+                _, pg_pchain, pg_exp, pg_best = SpecPilot.can_improve_from(
+                    pilot_gate, bi, pg_pchain, pg_exp, pg_best, eff_conf, bi + 1
+                )
+            drafts.append(nxt); confs.append(eff_conf)
             prev_tok = nxt
         if _ds_prof and m.rank == 0:
             tp["mk"] = time.perf_counter() - _t0
@@ -1112,16 +1221,18 @@ class SpecPilot:
         self._warm_ver = {2: 60.0, 3: 70.0, 4: 80.0, 5: 90.0, 6: 100.0}
         self._cold_extra = 0.0
         self.t_step = self._warm_step
-        self.t_draft = 7.0
+        self.t_draft = 6.0
         self.t_ver = dict(self._warm_ver)
         # Beta-smoothed acceptance counts: [pos][bucket] -> [hits, trials]
-        # Buckets: 0 (<0.40), 1 (0.40..0.65), 2 (0.65..0.85), 3 (>=0.85)
+        # 5 Buckets: 0 (<0.22 dead/tail), 1 (0.22..0.42), 2 (0.42..0.65), 3 (0.65..0.85), 4 (>=0.85)
+        # Isolates doomed T>0 tail samples (<0.22 -> ~15%) while keeping 0.42..0.65 (~55%) above cold break-even
+        # and unlocking K=5,6 deep chains on >=0.85 (~85-96%).
         priors = [
-            [(2.5, 5.0), (3.5, 5.0), (4.2, 5.0), (4.6, 5.0)],
-            [(1.8, 5.0), (2.8, 5.0), (3.7, 5.0), (4.4, 5.0)],
-            [(1.5, 5.0), (2.5, 5.0), (3.3, 5.0), (4.1, 5.0)],
-            [(1.2, 5.0), (2.0, 5.0), (3.0, 5.0), (3.8, 5.0)],
-            [(1.0, 5.0), (1.8, 5.0), (2.6, 5.0), (3.5, 5.0)],
+            [(0.6, 4.0), (1.5, 4.0), (2.2, 4.0), (3.25, 4.0), (3.85, 4.0)],
+            [(0.5, 4.0), (1.2, 4.0), (1.9, 4.0), (2.90, 4.0), (3.65, 4.0)],
+            [(0.4, 4.0), (1.0, 4.0), (1.7, 4.0), (2.70, 4.0), (3.55, 4.0)],
+            [(0.4, 4.0), (0.9, 4.0), (1.5, 4.0), (2.50, 4.0), (3.45, 4.0)],
+            [(0.4, 4.0), (0.8, 4.0), (1.4, 4.0), (2.40, 4.0), (3.35, 4.0)],
         ]
         self.stats = [[list(x) for x in row] for row in priors]
         self.skip_left = 0
@@ -1150,16 +1261,56 @@ class SpecPilot:
 
     @staticmethod
     def _bucket(c):
-        if c < 0.40: return 0
-        if c < 0.65: return 1
-        if c < 0.85: return 2
-        return 3
+        if c < 0.22: return 0
+        if c < 0.42: return 1
+        if c < 0.65: return 2
+        if c < 0.85: return 3
+        return 4
 
     def should_draft(self):
         if self.skip_left > 0:
             self.skip_left -= 1
             return False
         return True
+
+    def export_gate(self):
+        """Export deterministic float32 gate tuple (32 floats = 128 B) for lockstep early cut inside draft()."""
+        vals = [
+            float(self.t_step), float(self.t_draft),
+            float(self.t_ver.get(2, self.t_step + 12.0)),
+            float(self.t_ver.get(3, self.t_step + 24.0)),
+            float(self.t_ver.get(4, self.t_step + 36.0)),
+            float(self.t_ver.get(5, self.t_step + 48.0)),
+            float(self.t_ver.get(6, self.t_step + 60.0)),
+        ]
+        for i in range(5):
+            for b in range(5):
+                h, t = self.stats[i][b]
+                vals.append(float(h / t))
+        packed = struct.pack("<32f", *vals)
+        return packed, struct.unpack("<32f", packed)
+
+    @staticmethod
+    def can_improve_from(gate, bi, p_chain, exp_tok, best_rate, c_bi, lim_k):
+        """Exact lockstep check: given conf c_bi at position bi, can k = bi+1 (or any future k <= lim_k
+        under optimistic bucket=4) beat best_rate? If False, choose_k() is guaranteed to cut at <= bi,
+        so draft() can skip k_mk_i4_add + top_filter + USB4 RTT for bi..lim_k-1 immediately!"""
+        b = 0 if c_bi < 0.22 else (1 if c_bi < 0.42 else (2 if c_bi < 0.65 else (3 if c_bi < 0.85 else 4)))
+        p_i = gate[7 + bi * 5 + b]
+        p_ch = p_chain * p_i
+        exp_t = exp_tok + p_ch
+        t_dr = gate[1]
+        r_now = exp_t / (gate[2 + bi] + t_dr)
+        if r_now > best_rate:
+            return True, p_ch, exp_t, r_now
+        # Optimistic upper bound on future positions j = bi+1 .. lim_k-1 (assuming max bucket 4)
+        p_opt = p_ch; exp_opt = exp_t
+        for j in range(bi + 1, lim_k):
+            p_opt *= gate[7 + j * 5 + 4]
+            exp_opt += p_opt
+            if exp_opt / (gate[2 + j] + t_dr) > best_rate:
+                return True, p_ch, exp_t, best_rate
+        return False, p_ch, exp_t, best_rate
 
     def choose_k(self, confs):
         """Pick k in 0..len(confs) maximizing expected tok/ms given live timings & confidence-conditioned acceptance."""
@@ -1195,8 +1346,9 @@ class SpecPilot:
         self._sync_effective()
 
     def observe_draft(self, ms):
-        ms_c = min(ms, max(self.t_draft * 2.5, 25.0))
-        self.t_draft = 0.85 * self.t_draft + 0.15 * ms_c
+        ms_c = min(ms, max(self.t_draft * 1.5, 12.0))
+        a = 0.15 if ms_c < self.t_draft else 0.05
+        self.t_draft = (1.0 - a) * self.t_draft + a * ms_c
 
     def observe_verify(self, K, ms, confs, acc, had_miss=False):
         if K in self._warm_ver:
