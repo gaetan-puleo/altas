@@ -8,7 +8,7 @@ Saturated decode-path verification:
   - Zero-drain overlapped FFN (gr3_gate -> submit -> gr3_sh enqueued immediately behind!)
   - Zero-header exchange_raw() BF16 allreduce + 54%/46% bandwidth-balanced distinct-expert assignment!
 """
-import math, os, struct, time
+import math, os, struct, sys, time
 import numpy as np
 from athena_kfd import MEM_CACHED
 
@@ -120,7 +120,105 @@ class VerifyRunner:
         self._rx_mv = memoryview(self.rx_bf16).cast("B")
         self.cap_h = [g.alloc((K, dim), np.float32, MEM_CACHED) for _ in range(3)]
 
+        # Optional n+1 router-lens probe (ATHENA_PRED_PROBE=1): measurement only, never changes routing/outputs.
+        self._probe = os.environ.get("ATHENA_PRED_PROBE", "") not in ("", "0")
+        self._probe_prev = None
+        self._probe_stats = None
+        self._probe_calls = 0
+        if self._probe:
+            n_routed = hp["n_routed"]; n_act = hp["n_act"]
+            self._probe_xn = g.alloc((K, dim), np.float32, MEM_CACHED)
+            self._probe_gate = g.alloc((K, n_routed), np.float32, MEM_CACHED)
+            self._probe_e = g.alloc((K, n_act), np.int32, MEM_CACHED)
+            self._probe_w = g.alloc((K, n_act), np.float32, MEM_CACHED)
+            self._probe_gate2 = g.alloc((K, n_routed), np.float32, MEM_CACHED)
+            self._probe_e2 = g.alloc((K, n_act), np.int32, MEM_CACHED)
+            self._probe_w2 = g.alloc((K, n_act), np.float32, MEM_CACHED)
+            self._probe_e_mv = memoryview(self._probe_e).cast("B")
+            self._probe_e2_mv = memoryview(self._probe_e2).cast("B")
+            nL = hp["n_layers"]
+            self._probe_stats = {
+                "calls": 0, "variants": {
+                    "lens": [[0, 0, 0, 0, 0, 0, 0, 0] for _ in range(nL)],
+                    "gatein": [[0, 0, 0, 0, 0, 0, 0, 0] for _ in range(nL)],
+                },
+            }
+
         self._graphs = {}
+
+    def _probe_layer(self, L, K, te_flat, n_act, rt_sc_bits):
+        """Compare last layer's predictions for layer L with actual top-k; predict layer L+1.
+        Expects self.x = pre-FFN residual at layer L, self.xn = current router input at layer L."""
+        m = self.m; g = self.g; hp = m.hp
+        actual = [te_flat[ti * n_act:(ti + 1) * n_act] for ti in range(K)]
+        prev = self._probe_prev
+        if prev is not None:
+            st = self._probe_stats
+            for vi, name in enumerate(("lens", "gatein")):
+                preds = prev[vi]
+                rows = st["variants"][name]
+                for ti in range(K):
+                    a = actual[ti]; p = preds[ti]
+                    aset = set(a)
+                    row = rows[L]
+                    row[0] += 1
+                    for mi, M in enumerate((1, 2, 4, 6)):
+                        row[1 + mi] += len(set(p[:M]) & aset)
+                    row[5] += int(p[0] == a[0])
+                    row[6] += int(p[0] in aset)
+                    row[7] += int(set(p) == aset)
+        if L + 1 >= hp["n_layers"]:
+            self._probe_prev = None
+            return
+        dim = hp["dim"]; n_routed = hp["n_routed"]
+        eps_bits = _fbits(hp["norm_eps"])
+        dn = m.layers[L + 1]
+        # Router lens (paper 2612.13265): RMSNorm_target(pre-FFN residual_L) @ W_target^T, target bias applied by top6 kernel.
+        g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.x, dn["ffn_norm"], self._probe_xn, dim, eps_bits])
+        g.barrier()
+        g.launch(f"k_bf16_gemv_t{K}", ((n_routed + 3) // 4, 1, 1), (128, 1, 1),
+                 [dn["gate_w"], self._probe_xn, self._probe_gate, n_routed, dim])
+        g.barrier()
+        g.launch("k_router_top6_batch", (K, 1, 1), (32, 1, 1),
+                 [self._probe_gate, dn["gate_b_gpu"], self._probe_e, self._probe_w, rt_sc_bits])
+        # FATE/gate-in baseline: current layer's normalized gate input fed straight into next layer's gate.
+        g.launch(f"k_bf16_gemv_t{K}", ((n_routed + 3) // 4, 1, 1), (128, 1, 1),
+                 [dn["gate_w"], self.xn, self._probe_gate2, n_routed, dim])
+        g.barrier()
+        g.launch("k_router_top6_batch", (K, 1, 1), (32, 1, 1),
+                 [self._probe_gate2, dn["gate_b_gpu"], self._probe_e2, self._probe_w2, rt_sc_bits])
+        fence = g.submit()
+        g.wait(fence)
+        nb = K * n_act * 4
+        fmt = f"<{K * n_act}i"
+        lens = struct.unpack(fmt, self._probe_e_mv[:nb])
+        gatein = struct.unpack(fmt, self._probe_e2_mv[:nb])
+        self._probe_prev = ([lens[ti * n_act:(ti + 1) * n_act] for ti in range(K)],
+                            [gatein[ti * n_act:(ti + 1) * n_act] for ti in range(K)])
+
+    def _probe_report(self):
+        """Print cumulative prediction accuracy summary (called sparingly)."""
+        st = self._probe_stats
+        m = self.m
+        out = [f"[predprobe rank {m.rank}] calls={st['calls']}"]
+        for name in ("lens", "gatein"):
+            rows = st["variants"][name]
+            n = sum(r[0] for r in rows)
+            if n == 0:
+                continue
+            h1 = sum(r[1] for r in rows); h2 = sum(r[2] for r in rows)
+            h4 = sum(r[3] for r in rows); h6 = sum(r[4] for r in rows)
+            t1 = sum(r[5] for r in rows); t1in = sum(r[6] for r in rows); full = sum(r[7] for r in rows)
+            out.append(f"{name}: n={n} r@1={h1/(n*6):.3f} r@2={h2/(n*6):.3f} r@4={h4/(n*6):.3f} r@6={h6/(n*6):.3f} top1exact={t1/n:.3f} top1in={t1in/n:.3f} full={full/n:.3f}")
+        # Per-layer r@6 for lens and gatein (only layers with data)
+        if st["variants"]["lens"]:
+            vals = []
+            for L in range(len(st["variants"]["lens"])):
+                rl = st["variants"]["lens"][L]; rg = st["variants"]["gatein"][L]
+                if rl[0]:
+                    vals.append(f"{L}:{rl[4]/(rl[0]*6):.2f}/{rg[4]/(rg[0]*6):.2f}")
+            out.append("layer r@6 lens/gatein " + " ".join(vals))
+        print(" | ".join(out), file=sys.stderr, flush=True)
 
     def _fp8_k(self, wb_tup, x_buf, y_buf, K, grouped=False, ys=None):
         w, rows, k = wb_tup
@@ -330,6 +428,10 @@ class VerifyRunner:
         rt_fmt_e = f"<{K * n_act}i"
         rt_fmt_w = f"<{K * n_act}f"
         rt_nb = K * n_act * 4
+        if self._probe:
+            self._probe_prev = None
+            self._probe_stats["calls"] += 1
+        rt_sc_bits = _fbits(hp["route_scale"])
 
         for L, (d, (gr1, gr2, gr3_gate, gr3_sh, gr4)) in enumerate(zip(m.layers, layer_grs)):
             # 0. Single-pass multi-token Engram
@@ -484,6 +586,8 @@ class VerifyRunner:
             t0 = time.perf_counter()
             te_flat = struct.unpack(rt_fmt_e, self._top_e_mv[:rt_nb])
             tw_flat = struct.unpack(rt_fmt_w, self._top_w_mv[:rt_nb])
+            if self._probe and K >= 2:
+                self._probe_layer(L, K, te_flat, n_act, rt_sc_bits)
 
             all_e = sorted(set(te_flat))
             who = self._assign_distinct_balanced(L, all_e)
@@ -607,6 +711,8 @@ class VerifyRunner:
         T["head"] += time.perf_counter() - t0
 
         self._last_verify = (pos0, K, st_bak, st_snaps)
+        if self._probe and (self._probe_stats["calls"] in (1, 2, 5) or self._probe_stats["calls"] % 10 == 0):
+            self._probe_report()
         if profile:
             tot = sum(T.values())
             msg = f"  verify(K={K}) profile: " + " | ".join(f"{k}={v*1e3:.1f}ms" for k, v in sorted(T.items(), key=lambda x: -x[1])) + f" | sum={tot*1e3:.1f}ms"
