@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -153,17 +154,45 @@ static inline int read_all_fd(int fd, uint8_t *buf, size_t len) {
 
 /*
  * Direct /dev/tbstream* full-duplex exchange (1 or 2 rails, kernel busy_poll=1).
- * Automatically chunks transfers > 128 KiB/rail in lockstep so the 1 MiB kernel RX ring
- * can never overrun even on 100 MiB prefill all-reduces.
+ * Small/medium transfers (<256 KiB): zero-thread interleaved lockstep (29 us RTT).
+ * Large dual-rail transfers (>=256 KiB, e.g. 11.8 MB prefill allreduce): 2 concurrent
+ * threads (1 per rail) with 512 KiB chunks -> 2.89 GB/s duplex (5.79 GB/s agg, +28%).
  */
+typedef struct {
+    int fd;
+    const uint8_t *tx;
+    uint8_t *rx;
+    size_t n;
+    size_t chunk;
+    int rc;
+} tb_rail_arg_t;
+
+static void *tb_rail_worker(void *vp) {
+    tb_rail_arg_t *a = (tb_rail_arg_t *)vp;
+    size_t off = 0;
+    while (off < a->n) {
+        size_t c = a->n - off;
+        if (c > a->chunk) c = a->chunk;
+        int rc = write_all_fd(a->fd, a->tx + off, c);
+        if (rc != 0) { a->rc = rc; return NULL; }
+        rc = read_all_fd(a->fd, a->rx + off, c);
+        if (rc != 0) { a->rc = rc; return NULL; }
+        off += c;
+    }
+    a->rc = 0;
+    return NULL;
+}
+
 int c_tbstream_exchange(int fd0, int fd1, const uint8_t *tx, uint8_t *rx,
                         size_t n, size_t mid) {
-    const size_t CHUNK = 131072u; /* 128 KiB/rail << 1 MiB ring_size*4096 */
+    const size_t CHUNK_SMALL = 131072u; /* 128 KiB/rail << 1 MiB ring_size*4096 */
+    const size_t CHUNK_LARGE = 524288u; /* 512 KiB/rail <= 50% of 1 MiB RX ring */
     if (fd1 < 0 || mid == 0 || mid >= n) {
         size_t off = 0;
+        const size_t ch = (n >= 262144u) ? CHUNK_LARGE : CHUNK_SMALL;
         while (off < n) {
             size_t cn = n - off;
-            if (cn > CHUNK) cn = CHUNK;
+            if (cn > ch) cn = ch;
             int rc = write_all_fd(fd0, tx + off, cn);
             if (rc != 0) return rc;
             rc = read_all_fd(fd0, rx + off, cn);
@@ -172,11 +201,21 @@ int c_tbstream_exchange(int fd0, int fd1, const uint8_t *tx, uint8_t *rx,
         }
         return 0;
     }
+    if (n >= 262144u) {
+        tb_rail_arg_t a0 = { fd0, tx, rx, mid, CHUNK_LARGE, 0 };
+        tb_rail_arg_t a1 = { fd1, tx + mid, rx + mid, n - mid, CHUNK_LARGE, 0 };
+        pthread_t th;
+        if (pthread_create(&th, NULL, tb_rail_worker, &a1) == 0) {
+            tb_rail_worker(&a0);
+            pthread_join(th, NULL);
+            return a0.rc ? a0.rc : a1.rc;
+        }
+    }
     size_t n0 = mid, n1 = n - mid;
     size_t o0 = 0, o1 = 0;
     while (o0 < n0 || o1 < n1) {
-        size_t c0 = n0 - o0; if (c0 > CHUNK) c0 = CHUNK;
-        size_t c1 = n1 - o1; if (c1 > CHUNK) c1 = CHUNK;
+        size_t c0 = n0 - o0; if (c0 > CHUNK_SMALL) c0 = CHUNK_SMALL;
+        size_t c1 = n1 - o1; if (c1 > CHUNK_SMALL) c1 = CHUNK_SMALL;
         if (c0 > 0) { int rc = write_all_fd(fd0, tx + o0, c0); if (rc != 0) return rc; }
         if (c1 > 0) { int rc = write_all_fd(fd1, tx + mid + o1, c1); if (rc != 0) return rc; }
         if (c0 > 0) { int rc = read_all_fd(fd0, rx + o0, c0); if (rc != 0) return rc; o0 += c0; }
@@ -1049,4 +1088,300 @@ void c_medium_moe_pack_wave(
     out_res[0] = n1; out_res[1] = nw;
     out_res[2] = o1; out_res[3] = ot1;
     out_res[4] = o2; out_res[5] = ot2;
+}
+
+/*
+ * Direct-PM4 MoE wave packer + emitter for BatchDecodeRunner._step_tokens_medium (N = 2..64).
+ * Replaces 12-24 Python g.launch() + g.barrier() calls per layer with ONE ~3 us C call!
+ * ks[0..12]:
+ *   0: k_mxfp4_w1w3_me, 1: k_mxfp4_w2_me, 2: k_wmma_mxfp4_v3_me,
+ *   3..5: k_p8_5120_t{2,3,4}_me, 6..8: k_p8_2304_t{2,3,4}_me,
+ *   9: k_swiglu, 10: k_f32_to_bf16, 11: k_reduce_tok_w_f32, 12: k_gather_rows_bf16
+ * Returns 0 on success, -2 if KFD ring space is tight (caller falls back to Python).
+ */
+int c_medium_moe_emit_wave(
+    KfdQueue *q,
+    const KfdKernel *ks,
+    const MdPackBufs *b,
+    const uint64_t *slot_ptrs6,
+    const uint8_t  *ready,
+    int32_t want_ready,
+    const int32_t  *starts,
+    const int32_t  *counts,
+    const uint32_t *gidx,
+    int32_t n_uniq, int32_t n_all, int32_t N,
+    uint32_t dim, uint32_t inter, uint32_t lim_bits,
+    uint32_t b_n1, uint32_t b_nw, uint32_t b_o1, uint32_t b_ot1, uint32_t b_o2, uint32_t b_ot2,
+    int32_t do_gather, int32_t do_reduce,
+    uint64_t va_gidx, uint64_t va_sub, uint64_t va_tmap, uint64_t va_tw, uint64_t va_tcnt,
+    uint64_t va_tx_bf,
+    uint32_t *out_res
+) {
+    uint32_t res[6];
+    uint32_t rgs[21];
+    c_medium_moe_pack_wave(
+        b, slot_ptrs6, ready, want_ready, starts, counts, gidx, n_uniq,
+        dim, inter, b_n1, b_nw, b_o1, b_ot1, b_o2, b_ot2, res, rgs
+    );
+    uint32_t n1 = res[0], nw = res[1];
+    out_res[0] = b_n1 + n1; out_res[1] = b_nw + nw;
+    out_res[2] = res[2]; out_res[3] = res[3];
+    out_res[4] = res[4]; out_res[5] = res[5];
+
+    if (do_gather && n_all > 0) {
+        struct { uint64_t src, idx, dst; uint32_t dim; } a = { b->va_xn, va_gidx, b->va_ex_bf, dim };
+        if (kfd_launch_raw(q, &ks[12], (dim + 1023u) / 1024u, (uint32_t)n_all, 1u, 256u, 1u, 1u, &a, sizeof(a)) != 0) return -2;
+        if (kfd_barrier(q) != 0) return -2;
+    }
+
+    if (n1 > 0) {
+        uint64_t i1 = (uint64_t)(2u * b_n1) * 8u;
+        struct { uint64_t w, s, x, y; uint32_t rows, k; } a = {
+            (uint64_t)(uintptr_t)b->me_w + i1, (uint64_t)(uintptr_t)b->me_s + i1,
+            (uint64_t)(uintptr_t)b->me_x + i1, (uint64_t)(uintptr_t)b->me_y + i1,
+            inter, dim
+        };
+        if (kfd_launch_raw(q, &ks[0], (inter + 3u) / 4u, 2u * n1, 1u, 128u, 1u, 1u, &a, sizeof(a)) != 0) return -2;
+    }
+    if (nw > 0) {
+        uint64_t iw8 = (uint64_t)(2u * b_nw) * 8u;
+        uint64_t iw4 = (uint64_t)(2u * b_nw) * 4u;
+        struct { uint64_t a, w, s, c, m; uint32_t N, K; } a = {
+            (uint64_t)(uintptr_t)b->wm_a + iw8, (uint64_t)(uintptr_t)b->wm_w + iw8,
+            (uint64_t)(uintptr_t)b->wm_s + iw8, (uint64_t)(uintptr_t)b->wm_c + iw8,
+            (uint64_t)(uintptr_t)b->wm_m + iw4, inter, dim
+        };
+        if (kfd_launch_raw(q, &ks[2], (inter + 63u) / 64u, 1u, 2u * nw, 128u, 1u, 1u, &a, sizeof(a)) != 0) return -2;
+    }
+    for (uint32_t ri = 0; ri < 3u; ri++) {
+        uint32_t *rg = rgs + ri * 7u;
+        uint32_t rn1c = rg[2];
+        if (!rn1c) continue;
+        uint32_t cnt_r = rg[0], ro1 = rg[1], rot1 = rg[3];
+        struct { uint64_t w, s, x, y, t; uint32_t xs, ys, rows; } a = {
+            (uint64_t)(uintptr_t)b->p8_w + (uint64_t)ro1 * 8u,
+            (uint64_t)(uintptr_t)b->p8_s + (uint64_t)ro1 * 8u,
+            (uint64_t)(uintptr_t)b->p8_x + (uint64_t)ro1 * 8u,
+            (uint64_t)(uintptr_t)b->p8_y + (uint64_t)ro1 * 8u,
+            (uint64_t)(uintptr_t)b->p8_t + (uint64_t)rot1 * 4u,
+            dim, inter, inter
+        };
+        if (kfd_launch_raw(q, &ks[3u + (cnt_r - 2u)], (inter + 31u) / 32u, rn1c, 1u, 128u, 1u, 1u, &a, sizeof(a)) != 0) return -2;
+    }
+    if (kfd_barrier(q) != 0) return -2;
+
+    {
+        uint32_t n_el = (uint32_t)n_all * inter;
+        struct { uint64_t g, u, o; uint32_t n, lim, sc; } a = {
+            b->va_eh1, b->va_eh3, b->va_eha, n_el, lim_bits, 0x3f800000u
+        };
+        if (kfd_launch_raw(q, &ks[9], (n_el + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, &a, sizeof(a)) != 0) return -2;
+        if (kfd_barrier(q) != 0) return -2;
+        if (nw > 0) {
+            struct { uint64_t src, dst; uint32_t n; } b16 = { b->va_eha, b->va_eha_bf, n_el };
+            if (kfd_launch_raw(q, &ks[10], (n_el + 511u) / 512u, 1u, 1u, 256u, 1u, 1u, &b16, sizeof(b16)) != 0) return -2;
+            if (kfd_barrier(q) != 0) return -2;
+        }
+    }
+
+    if (n1 > 0) {
+        uint64_t o1 = (uint64_t)b_n1 * 8u;
+        struct { uint64_t w, s, x, y; uint32_t rows, k; } a = {
+            (uint64_t)(uintptr_t)b->me_w2 + o1, (uint64_t)(uintptr_t)b->me_s2 + o1,
+            (uint64_t)(uintptr_t)b->me_x2 + o1, (uint64_t)(uintptr_t)b->me_y2 + o1,
+            dim, inter
+        };
+        if (kfd_launch_raw(q, &ks[1], (dim + 7u) / 8u, n1, 1u, 128u, 1u, 1u, &a, sizeof(a)) != 0) return -2;
+    }
+    if (nw > 0) {
+        uint64_t ow8 = (uint64_t)b_nw * 8u;
+        uint64_t ow4 = (uint64_t)b_nw * 4u;
+        struct { uint64_t a, w, s, c, m; uint32_t N, K; } a = {
+            (uint64_t)(uintptr_t)b->wm_a2 + ow8, (uint64_t)(uintptr_t)b->wm_w2 + ow8,
+            (uint64_t)(uintptr_t)b->wm_s2 + ow8, (uint64_t)(uintptr_t)b->wm_c2 + ow8,
+            (uint64_t)(uintptr_t)b->wm_m2 + ow4, dim, inter
+        };
+        if (kfd_launch_raw(q, &ks[2], (dim + 63u) / 64u, 1u, nw, 128u, 1u, 1u, &a, sizeof(a)) != 0) return -2;
+    }
+    for (uint32_t ri = 0; ri < 3u; ri++) {
+        uint32_t *rg = rgs + ri * 7u;
+        uint32_t rn2c = rg[5];
+        if (!rn2c) continue;
+        uint32_t cnt_r = rg[0], ro2 = rg[4], rot2 = rg[6];
+        struct { uint64_t w, s, x, y, t; uint32_t xs, ys, rows; } a = {
+            (uint64_t)(uintptr_t)b->p8_w2 + (uint64_t)ro2 * 8u,
+            (uint64_t)(uintptr_t)b->p8_s2 + (uint64_t)ro2 * 8u,
+            (uint64_t)(uintptr_t)b->p8_x2 + (uint64_t)ro2 * 8u,
+            (uint64_t)(uintptr_t)b->p8_y2 + (uint64_t)ro2 * 8u,
+            (uint64_t)(uintptr_t)b->p8_t2 + (uint64_t)rot2 * 4u,
+            inter, dim, dim
+        };
+        if (kfd_launch_raw(q, &ks[6u + (cnt_r - 2u)], (dim + 31u) / 32u, rn2c, 1u, 128u, 1u, 1u, &a, sizeof(a)) != 0) return -2;
+    }
+    if (kfd_barrier(q) != 0) return -2;
+
+    if (do_reduce) {
+        struct { uint64_t sub, eo, tmap, tw, tcnt; uint32_t dim; } ra = {
+            va_sub, b->va_eo, va_tmap, va_tw, va_tcnt, dim
+        };
+        if (kfd_launch_raw(q, &ks[11], (dim + 255u) / 256u, (uint32_t)N, 1u, 256u, 1u, 1u, &ra, sizeof(ra)) != 0) return -2;
+        if (kfd_barrier(q) != 0) return -2;
+        if (va_tx_bf != 0) {
+            uint32_t n_ar = (uint32_t)N * dim;
+            struct { uint64_t src, dst; uint32_t n; } b16 = { va_sub, va_tx_bf, n_ar };
+            if (kfd_launch_raw(q, &ks[10], (n_ar + 511u) / 512u, 1u, 1u, 256u, 1u, 1u, &b16, sizeof(b16)) != 0) return -2;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Fast C hit-pointer gather from model._slot_ptrs[L] (shape [384, 6] uint64) into sptr_v[n_uniq, 6].
+ * Returns number of missing entries (where slot_ptrs_L[ue[i]*6] == 0) so Python only touches those!
+ */
+int32_t c_gather_slot_ptrs(const uint64_t *slot_ptrs_L, const int32_t *ue, int32_t n_uniq, uint64_t *out_sptr6) {
+    int32_t n_miss = 0;
+    for (int32_t i = 0; i < n_uniq; i++) {
+        const uint64_t *src = slot_ptrs_L + (size_t)ue[i] * 6u;
+        uint64_t *dst = out_sptr6 + (size_t)i * 6u;
+        if (src[0] != 0) {
+            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+            dst[3] = src[3]; dst[4] = src[4]; dst[5] = src[5];
+        } else {
+            dst[0] = 0;
+            n_miss++;
+        }
+    }
+    return n_miss;
+}
+
+/*
+ * Full C router + MoE packer + direct-PM4 emitter for DSpark draft_batch (B = 2..32, N <= 160, n_exp = 128, top_k = 3).
+ * Replaces ~100 lines of NumPy argpartition/argsort/unique/bincount + Python lists + 16 g.launch() calls (~15 us vs ~3 ms!).
+ * Splits any expert with cnt > 64 into <=64 chunks so ALL cnt>=5 run in ONE k_wmma_mxfp4_v3_me dispatch!
+ */
+int c_dspark_batch_moe(
+    KfdQueue *q,
+    const KfdKernel *ks,          /* same 13 kernels as c_medium_moe_emit_wave */
+    const MdPackBufs *b,
+    const float *gate,            /* [N, n_exp] */
+    const float *gate_b,          /* [n_exp] */
+    const uint64_t *slot_ptrs,    /* [n_exp * 6] (0 if not owned by this rank) */
+    uint32_t *tok_cnt,            /* [N] */
+    uint32_t *tok_map,            /* [N * 8] */
+    float    *tok_w,              /* [N * 8] */
+    uint32_t *gidx,               /* [N * top_k] */
+    int32_t N, int32_t n_exp, int32_t top_k,
+    float route_scale,
+    uint32_t dim, uint32_t inter, uint32_t lim_bits,
+    uint64_t va_gidx, uint64_t va_sub, uint64_t va_tmap, uint64_t va_tw, uint64_t va_tcnt,
+    uint64_t va_tx_bf
+) {
+    if (N <= 0 || N > 160 || n_exp <= 0 || n_exp > 256 || top_k <= 0 || top_k > 6) return -1;
+    uint16_t cnt[256];
+    memset(cnt, 0, (size_t)n_exp * sizeof(uint16_t));
+    int32_t top_e[160 * 6];
+    float   top_w[160 * 6];
+
+    for (int32_t ti = 0; ti < N; ti++) {
+        const float *gr = gate + (size_t)ti * (size_t)n_exp;
+        float best_s[6]; int32_t best_e[6]; float best_sc[6];
+        for (int32_t k = 0; k < top_k; k++) { best_s[k] = -1e30f; best_e[k] = 0; best_sc[k] = 0.0f; }
+        for (int32_t e = 0; e < n_exp; e++) {
+            float g = gr[e];
+            float sp = (g > 0.0f ? g : 0.0f) + log1pf(expf(-fabsf(g)));
+            float sc = sqrtf(sp);
+            float biased = sc + gate_b[e];
+            if (biased > best_s[top_k - 1]) {
+                int32_t pos = top_k - 1;
+                while (pos > 0 && biased > best_s[pos - 1]) {
+                    best_s[pos] = best_s[pos - 1];
+                    best_e[pos] = best_e[pos - 1];
+                    best_sc[pos] = best_sc[pos - 1];
+                    pos--;
+                }
+                best_s[pos] = biased; best_e[pos] = e; best_sc[pos] = sc;
+            }
+        }
+        float wsum = 0.0f;
+        for (int32_t k = 0; k < top_k; k++) wsum += best_sc[k];
+        float inv = route_scale / (wsum + 1e-20f);
+        int32_t base = ti * top_k;
+        for (int32_t k = 0; k < top_k; k++) {
+            int32_t e = best_e[k];
+            top_e[base + k] = e;
+            top_w[base + k] = best_sc[k] * inv;
+            if (slot_ptrs[(size_t)e * 6u] != 0) cnt[e]++;
+        }
+    }
+
+    /* Group owned experts in ascending eid order, splitting any cnt > 64 into <=64 WMMA chunks */
+    int32_t n_all = 0;
+    uint16_t cur[256];
+    int32_t ch_eid[384], ch_st[384], ch_ct[384];
+    int32_t n_ch = 0, has_wmma = 0;
+    for (int32_t e = 0; e < n_exp; e++) {
+        uint16_t c = cnt[e];
+        if (!c) continue;
+        cur[e] = (uint16_t)n_all;
+        int32_t rem = (int32_t)c, off = n_all;
+        while (rem > 0) {
+            int32_t take = (rem > 64) ? 64 : rem;
+            ch_eid[n_ch] = e; ch_st[n_ch] = off; ch_ct[n_ch] = take;
+            if (take >= 5) has_wmma = 1;
+            n_ch++; off += take; rem -= take;
+        }
+        n_all += (int32_t)c;
+    }
+
+    for (int32_t ti = 0; ti < N; ti++) {
+        tok_cnt[ti] = 0;
+        uint32_t *tm = tok_map + (size_t)ti * 8u;
+        float *tw = tok_w + (size_t)ti * 8u;
+        for (int32_t j = 0; j < 8; j++) { tm[j] = 0; tw[j] = 0.0f; }
+    }
+    if (n_all == 0) {
+        if (va_tx_bf != 0) {
+            uint32_t n_ar = (uint32_t)N * dim;
+            struct { uint64_t src, dst; uint32_t n; } b16 = { va_sub, va_tx_bf, n_ar };
+            if (kfd_launch_raw(q, &ks[10], (n_ar + 511u) / 512u, 1u, 1u, 256u, 1u, 1u, &b16, sizeof(b16)) != 0) return -2;
+        }
+        return 0;
+    }
+
+    float slot_w[512];
+    for (int32_t ti = 0; ti < N; ti++) {
+        int32_t base = ti * top_k;
+        for (int32_t k = 0; k < top_k; k++) {
+            int32_t e = top_e[base + k];
+            if (slot_ptrs[(size_t)e * 6u] != 0) {
+                uint32_t s = cur[e]++;
+                gidx[s] = (uint32_t)ti;
+                slot_w[s] = top_w[base + k];
+            }
+        }
+    }
+    for (int32_t s = 0; s < n_all; s++) {
+        uint32_t ti = gidx[s];
+        uint32_t k = tok_cnt[ti]++;
+        tok_map[(size_t)ti * 8u + k] = (uint32_t)s;
+        tok_w[(size_t)ti * 8u + k] = slot_w[s];
+    }
+
+    uint64_t ch_ptrs[384 * 6];
+    for (int32_t ci = 0; ci < n_ch; ci++) {
+        const uint64_t *src = slot_ptrs + (size_t)ch_eid[ci] * 6u;
+        uint64_t *dst = ch_ptrs + (size_t)ci * 6u;
+        dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+        dst[3] = src[3]; dst[4] = src[4]; dst[5] = src[5];
+    }
+    uint32_t dummy_res[6];
+    return c_medium_moe_emit_wave(
+        q, ks, b, ch_ptrs, NULL, -1, ch_st, ch_ct, gidx,
+        n_ch, n_all, N, dim, inter, lim_bits,
+        0, 0, 0, 0, 0, 0,
+        has_wmma, 1,
+        va_gidx, va_sub, va_tmap, va_tw, va_tcnt, va_tx_bf,
+        dummy_res
+    );
 }

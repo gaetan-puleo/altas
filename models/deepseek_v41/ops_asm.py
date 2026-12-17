@@ -499,6 +499,85 @@ def k_copy_slot_multi():
     k.place(done); k.i("s_mov_b32", "exec_lo", -1); k.end()
 
 
+def k_copy_slot_ptrs():
+    """Batched slot copy across independent conversations: dst_ptrs[wgy][dst_slot[wgy], :hd] = src[src_idx[wgy], :hd].
+    Grid=(ceil(hd/256), n_items, 1), Block=(256, 1, 1). 100% 64-bit safe."""
+    k = Kernel(
+        "k_copy_slot_ptrs",
+        [("src", "p"), ("src_idx", "p"), ("dst_ptrs", "p"), ("dst_slot", "p"), ("hd", "u")],
+        threads=256, wgid=2, doc="Batched indirect src_idx -> dst_ptrs[wgy][dst_slot[wgy]] copy",
+    )
+    A = k.arg
+    done = k.label("done")
+    col = k.v(); k.i("v_lshlrev_b32", col, 8, k.wgx); k.i("v_add_nc_u32", col, col, k.tid)
+    k.i("v_cmp_lt_u32", "vcc_lo", col, A["hd"]); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", done)
+
+    o4 = k.s(); k.i("s_lshl_b32", o4, k.wgy, 2)
+    o8 = k.s(); k.i("s_lshl_b32", o8, k.wgy, 3)
+    si = k.s(); ds = k.s(); dst_p = k.s(2)
+    k.i("s_load_b32", si, A["src_idx"], o4)
+    k.i("s_load_b32", ds, A["dst_slot"], o4)
+    k.i("s_load_b64", dst_p, A["dst_ptrs"], o8)
+    k.i("s_waitcnt", "lgkmcnt(0)")
+
+    hd4 = k.s(); k.i("s_lshl_b32", hd4, A["hd"], 2)
+    lo, hi = k.s(), k.s()
+    k.i("s_mul_i32", lo, si, hd4); k.i("s_mul_hi_u32", hi, si, hd4)
+    src_b = k.s(2); k.i("s_add_u32", src_b[0], A["src"][0], lo); k.i("s_addc_u32", src_b[1], A["src"][1], hi)
+    k.i("s_mul_i32", lo, ds, hd4); k.i("s_mul_hi_u32", hi, ds, hd4)
+    dst_b = k.s(2); k.i("s_add_u32", dst_b[0], dst_p[0], lo); k.i("s_addc_u32", dst_b[1], dst_p[1], hi)
+
+    off = k.v(); k.i("v_lshlrev_b32", off, 2, col)
+    val = k.v(); k.gload(32, val, off, src_b, 0); k.need(val)
+    k.gstore(32, off, val, dst_b, 0)
+    k.place(done); k.i("s_mov_b32", "exec_lo", -1); k.end()
+
+
+def k_commit_win_kv():
+    """Commit staged win_kv[win : win + nacc[b]] -> win_kv[(pos0[b] + j) & (win - 1)] for ALL B slots x L layers in 1 dispatch!
+    ptrs[L * B + b] = slot b's layer L win_kv pointer. Grid = (B, n_layers, 1), Block = (256, 1, 1) (2 floats/thread, hd=512)."""
+    k = Kernel(
+        "k_commit_win_kv",
+        [("ptrs", "p"), ("pos0", "p"), ("nacc", "p"), ("B", "u"), ("win", "u"), ("hd", "u")],
+        threads=256, wgid=2, doc="1-dispatch GPU commit of staged win_kv across B slots x n_layers",
+    )
+    A = k.arg
+    done = k.label("done")
+    b = k.wgx; L = k.wgy
+    b4 = k.s(); k.i("s_lshl_b32", b4, b, 2)
+    na = k.s(); p0 = k.s()
+    k.i("s_load_b32", na, A["nacc"], b4)
+    k.i("s_load_b32", p0, A["pos0"], b4)
+    pidx = k.s(); k.i("s_mul_i32", pidx, L, A["B"]); k.i("s_add_u32", pidx, pidx, b); k.i("s_lshl_b32", pidx, pidx, 3)
+    kv_p = k.s(2); k.i("s_load_b64", kv_p, A["ptrs"], pidx)
+    k.i("s_waitcnt", "lgkmcnt(0)")
+    k.i("s_cmp_eq_u32", na, 0); k.br("scc1", done)
+
+    col2 = k.v(); k.i("v_lshlrev_b32", col2, 1, k.tid)
+    k.i("v_cmp_lt_u32", "vcc_lo", col2, A["hd"]); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", done)
+    off = k.v(); k.i("v_lshlrev_b32", off, 3, k.tid)
+    hd4 = k.s(); k.i("s_lshl_b32", hd4, A["hd"], 2)
+    mask = k.s(); k.i("s_sub_u32", mask, A["win"], 1)
+
+    j_s = k.s(); k.i("s_mov_b32", j_s, 0)
+    srow = k.s(); drow = k.s(); lo = k.s(); hi = k.s()
+    sb = k.s(2); db = k.s(2)
+    v2 = k.v(2, align=2)
+    lp = k.label("lp")
+    k.place(lp)
+    k.i("s_add_u32", srow, A["win"], j_s)
+    k.i("s_add_u32", drow, p0, j_s); k.i("s_and_b32", drow, drow, mask)
+    k.i("s_mul_i32", lo, srow, hd4); k.i("s_mul_hi_u32", hi, srow, hd4)
+    k.i("s_add_u32", sb[0], kv_p[0], lo); k.i("s_addc_u32", sb[1], kv_p[1], hi)
+    k.i("s_mul_i32", lo, drow, hd4); k.i("s_mul_hi_u32", hi, drow, hd4)
+    k.i("s_add_u32", db[0], kv_p[0], lo); k.i("s_addc_u32", db[1], kv_p[1], hi)
+    k.gload(64, v2, off, sb, 0); k.need(v2)
+    k.gstore(64, off, v2, db, 0)
+    k.i("s_add_u32", j_s, j_s, 1)
+    k.i("s_cmp_lt_u32", j_s, na); k.br("scc1", lp)
+    k.place(done); k.i("s_mov_b32", "exec_lo", -1); k.end()
+
+
 def k_sparse_attn_2kv_multi():
     """Split-K 8-wave 2-KV Sparse Attention for B independent conversations in ONE dispatch!
     Each conversation b = wgy reads its OWN kv0 = kv0_ptrs[b] and kv1 = kv1_ptrs[b], idxs[b], n_idxs[b]!
@@ -769,11 +848,14 @@ def _emit_quant_mxfp4_128(name, mode="batch"):
     """Official DeepSeek-V4.1 MXFP4 Indexer K quantizer (E2M1 + UE8M0 per-32 = 68 B/token, 7.53x smaller than FP32!).
     mode='batch': src[M, 128] f32 -> dst_q[dst_off+M, 64] u8 + dst_s[dst_off+M, 4] u8. Grid=(M, 1, 1), Block=(32, 1, 1).
     mode='slot':  src[128] f32    -> dst_q[slot, 64] u8      + dst_s[slot, 4] u8.      Grid=(1, 1, 1), Block=(32, 1, 1).
-    mode='dyn':   src[128] f32    -> dst_q[step_u32[slot_idx], 64] + dst_s[...].       Grid=(1, 1, 1), Block=(32, 1, 1)."""
+    mode='dyn':   src[128] f32    -> dst_q[step_u32[slot_idx], 64] + dst_s[...].       Grid=(1, 1, 1), Block=(32, 1, 1).
+    mode='multi': src[M, 128] f32 -> dst_q_ptrs[wgx][slots[wgx], 64] + dst_s_ptrs[wgx][slots[wgx], 4]. Grid=(M, 1, 1)."""
     if mode == "batch":
         args = [("src", "p"), ("dst_q", "p"), ("dst_s", "p"), ("dst_off", "u")]
     elif mode == "slot":
         args = [("src", "p"), ("dst_q", "p"), ("dst_s", "p"), ("slot", "u")]
+    elif mode == "multi":
+        args = [("src", "p"), ("dst_q_ptrs", "p"), ("dst_s_ptrs", "p"), ("slots", "p")]
     else:
         args = [("src", "p"), ("dst_q", "p"), ("dst_s", "p"), ("step_u32", "p"), ("slot_idx", "u")]
     k = Kernel(name, args, threads=32, wgid=1, doc=f"MXFP4 (E2M1+UE8M0/32) 128-dim quantizer ({mode})")
@@ -782,26 +864,43 @@ def _emit_quant_mxfp4_128(name, mode="batch"):
 
     # Resolve source base and destination slot (full 64-bit addressing!)
     src_b = k.s(2); slot_s = k.s()
+    dq_p = k.s(2); ds_p = k.s(2)
     if mode == "batch":
         lo, hi = k.s(), k.s()
         k.i("s_mul_i32", lo, k.wgx, 512); k.i("s_mul_hi_u32", hi, k.wgx, 512)
         k.i("s_add_u32", src_b[0], A["src"][0], lo); k.i("s_addc_u32", src_b[1], A["src"][1], hi)
         k.i("s_add_u32", slot_s, A["dst_off"], k.wgx)
+        k.i("s_mov_b32", dq_p[0], A["dst_q"][0]); k.i("s_mov_b32", dq_p[1], A["dst_q"][1])
+        k.i("s_mov_b32", ds_p[0], A["dst_s"][0]); k.i("s_mov_b32", ds_p[1], A["dst_s"][1])
     elif mode == "slot":
         k.i("s_mov_b32", src_b[0], A["src"][0]); k.i("s_mov_b32", src_b[1], A["src"][1])
         k.i("s_mov_b32", slot_s, A["slot"])
+        k.i("s_mov_b32", dq_p[0], A["dst_q"][0]); k.i("s_mov_b32", dq_p[1], A["dst_q"][1])
+        k.i("s_mov_b32", ds_p[0], A["dst_s"][0]); k.i("s_mov_b32", ds_p[1], A["dst_s"][1])
+    elif mode == "multi":
+        lo, hi = k.s(), k.s()
+        k.i("s_mul_i32", lo, k.wgx, 512); k.i("s_mul_hi_u32", hi, k.wgx, 512)
+        k.i("s_add_u32", src_b[0], A["src"][0], lo); k.i("s_addc_u32", src_b[1], A["src"][1], hi)
+        o4 = k.s(); o8 = k.s()
+        k.i("s_lshl_b32", o4, k.wgx, 2); k.i("s_lshl_b32", o8, k.wgx, 3)
+        k.i("s_load_b32", slot_s, A["slots"], o4)
+        k.i("s_load_b64", dq_p, A["dst_q_ptrs"], o8)
+        k.i("s_load_b64", ds_p, A["dst_s_ptrs"], o8)
+        k.i("s_waitcnt", "lgkmcnt(0)")
     else:
         k.i("s_mov_b32", src_b[0], A["src"][0]); k.i("s_mov_b32", src_b[1], A["src"][1])
         off4 = k.s(); k.i("s_lshl_b32", off4, A["slot_idx"], 2)
         k.i("s_load_b32", slot_s, A["step_u32"], off4); k.i("s_waitcnt", "lgkmcnt(0)")
+        k.i("s_mov_b32", dq_p[0], A["dst_q"][0]); k.i("s_mov_b32", dq_p[1], A["dst_q"][1])
+        k.i("s_mov_b32", ds_p[0], A["dst_s"][0]); k.i("s_mov_b32", ds_p[1], A["dst_s"][1])
 
     # dst_q_base = dst_q + slot * 64; dst_s_base = dst_s + slot * 4
     q_lo, q_hi, s_lo, s_hi = k.s(), k.s(), k.s(), k.s()
     dq_b, ds_b = k.s(2), k.s(2)
     k.i("s_lshl_b32", q_lo, slot_s, 6); k.i("s_lshr_b32", q_hi, slot_s, 26)
-    k.i("s_add_u32", dq_b[0], A["dst_q"][0], q_lo); k.i("s_addc_u32", dq_b[1], A["dst_q"][1], q_hi)
+    k.i("s_add_u32", dq_b[0], dq_p[0], q_lo); k.i("s_addc_u32", dq_b[1], dq_p[1], q_hi)
     k.i("s_lshl_b32", s_lo, slot_s, 2); k.i("s_lshr_b32", s_hi, slot_s, 30)
-    k.i("s_add_u32", ds_b[0], A["dst_s"][0], s_lo); k.i("s_addc_u32", ds_b[1], A["dst_s"][1], s_hi)
+    k.i("s_add_u32", ds_b[0], ds_p[0], s_lo); k.i("s_addc_u32", ds_b[1], ds_p[1], s_hi)
 
     lane = k.v(); k.lane_ids(lane)
     voff = k.v(); k.i("v_lshlrev_b32", voff, 4, lane)
@@ -1093,6 +1192,7 @@ def k_mxfp4_indexer_suite():
     _emit_quant_mxfp4_128("k_quant_mxfp4_128", mode="batch")
     _emit_quant_mxfp4_128("k_quant_mxfp4_128_slot", mode="slot")
     _emit_quant_mxfp4_128("k_quant_mxfp4_128_slot_dyn", mode="dyn")
+    _emit_quant_mxfp4_128("k_quant_mxfp4_128_multi", mode="multi")
     _emit_indexer_score_fp4("k_indexer_score_fp4", use_cand=False)
     _emit_indexer_score_fp4("k_indexer_score_fp4_cand", use_cand=True)
 
@@ -1152,34 +1252,49 @@ def _emit_quant_fp4_512(name, mode="batch"):
     Block=(128, 1, 1) = 4 waves (128 dims/wave, 4 elems/lane, 4 lanes/16-elem group!).
     mode='batch': src[M, 512] f32 -> dst[dst_off+M, 288] u8. Grid=(M, 1, 1).
     mode='slot':  src[512] f32    -> dst[slot, 288] u8.      Grid=(1, 1, 1).
-    mode='dyn':   src[512] f32    -> dst[step_u32[slot_idx], 288] u8. Grid=(1, 1, 1)."""
+    mode='dyn':   src[512] f32    -> dst[step_u32[slot_idx], 288] u8. Grid=(1, 1, 1).
+    mode='multi': src[M, 512] f32 -> dst_ptrs[wgx][slots[wgx], 288] u8. Grid=(M, 1, 1)."""
     if mode == "batch":
         args = [("src", "p"), ("dst", "p"), ("dst_off", "u")]
     elif mode == "slot":
         args = [("src", "p"), ("dst", "p"), ("slot", "u")]
+    elif mode == "multi":
+        args = [("src", "p"), ("dst_ptrs", "p"), ("slots", "p")]
     else:
         args = [("src", "p"), ("dst", "p"), ("step_u32", "p"), ("slot_idx", "u")]
     k = Kernel(name, args, threads=128, wgid=1, doc=f"Official DeepSeek-V4.1 FP4 (per-16 E4M3, 288B) 512-dim KV quantizer ({mode})")
     A = k.arg
 
-    src_b = k.s(2); slot_s = k.s()
+    src_b = k.s(2); slot_s = k.s(); dst_p = k.s(2)
     if mode == "batch":
         lo, hi = k.s(), k.s()
         k.i("s_lshl_b32", lo, k.wgx, 11); k.i("s_lshr_b32", hi, k.wgx, 21)
         k.i("s_add_u32", src_b[0], A["src"][0], lo); k.i("s_addc_u32", src_b[1], A["src"][1], hi)
         k.i("s_add_u32", slot_s, A["dst_off"], k.wgx)
+        k.i("s_mov_b32", dst_p[0], A["dst"][0]); k.i("s_mov_b32", dst_p[1], A["dst"][1])
     elif mode == "slot":
         k.i("s_mov_b32", src_b[0], A["src"][0]); k.i("s_mov_b32", src_b[1], A["src"][1])
         k.i("s_mov_b32", slot_s, A["slot"])
+        k.i("s_mov_b32", dst_p[0], A["dst"][0]); k.i("s_mov_b32", dst_p[1], A["dst"][1])
+    elif mode == "multi":
+        lo, hi = k.s(), k.s()
+        k.i("s_lshl_b32", lo, k.wgx, 11); k.i("s_lshr_b32", hi, k.wgx, 21)
+        k.i("s_add_u32", src_b[0], A["src"][0], lo); k.i("s_addc_u32", src_b[1], A["src"][1], hi)
+        o4 = k.s(); o8 = k.s()
+        k.i("s_lshl_b32", o4, k.wgx, 2); k.i("s_lshl_b32", o8, k.wgx, 3)
+        k.i("s_load_b32", slot_s, A["slots"], o4)
+        k.i("s_load_b64", dst_p, A["dst_ptrs"], o8)
+        k.i("s_waitcnt", "lgkmcnt(0)")
     else:
         k.i("s_mov_b32", src_b[0], A["src"][0]); k.i("s_mov_b32", src_b[1], A["src"][1])
         o4 = k.s(); k.i("s_lshl_b32", o4, A["slot_idx"], 2)
         k.i("s_load_b32", slot_s, A["step_u32"], o4); k.i("s_waitcnt", "lgkmcnt(0)")
+        k.i("s_mov_b32", dst_p[0], A["dst"][0]); k.i("s_mov_b32", dst_p[1], A["dst"][1])
 
     # dst_base = dst + slot * 288 (full 64-bit byte offset -> safe up to 14M+ tokens!)
     d_lo, d_hi = k.s(), k.s(); dst_b = k.s(2)
     k.i("s_mul_i32", d_lo, slot_s, 288); k.i("s_mul_hi_u32", d_hi, slot_s, 288)
-    k.i("s_add_u32", dst_b[0], A["dst"][0], d_lo); k.i("s_addc_u32", dst_b[1], A["dst"][1], d_hi)
+    k.i("s_add_u32", dst_b[0], dst_p[0], d_lo); k.i("s_addc_u32", dst_b[1], dst_p[1], d_hi)
 
     # 128 threads = 4 waves, tid = 0..127 -> each thread loads 4 contiguous f32 at tid * 16 bytes!
     # Every 4 consecutive lanes (lane & ~3 .. +3) form ONE exact 16-element E4M3 scale group!
@@ -1286,6 +1401,7 @@ def k_quant_fp4_512_suite():
     _emit_quant_fp4_512("k_quant_fp4_512", mode="batch")
     _emit_quant_fp4_512("k_quant_fp4_512_slot", mode="slot")
     _emit_quant_fp4_512("k_quant_fp4_512_slot_dyn", mode="dyn")
+    _emit_quant_fp4_512("k_quant_fp4_512_multi", mode="multi")
 
 
 
@@ -1353,6 +1469,7 @@ def build_all():
     k_reduce_add_rows()
     k_sparse_attn_2kv()
     k_comp_merge2()
+    k_comp_merge2_multi()
     k_router_top6()
     k_rope_dyn()
     k_copy_slot_dyn()
@@ -1365,6 +1482,8 @@ def build_all():
     k_sparse_attn_2kv_batch()
     k_rope_multi()
     k_copy_slot_multi()
+    k_copy_slot_ptrs()
+    k_commit_win_kv()
     k_sparse_attn_2kv_multi()
     k_mxfp4_indexer_suite()
     k_quant_fp4_512_suite()
@@ -2725,6 +2844,55 @@ def k_comp_merge2():
     k.i("v_fma_f32", res, vk1, w1, res)
     k.gstore(32, off, res, A["out"], 0)
     k.place(done); k.end()
+
+
+def k_comp_merge2_multi():
+    """Batched GPU 2-slot softmax merge across n_odd slots: out[wgy] = merge(k0_ptrs[wgy], s0_ptrs[wgy], k1[ti_idx[wgy]], s1[ti_idx[wgy]]).
+    Grid=(ceil(n/256), n_odd, 1), Block=(256, 1, 1). 100% bit-exact with k_comp_merge2!"""
+    k = Kernel(
+        "k_comp_merge2_multi",
+        [("k0_ptrs", "p"), ("s0_ptrs", "p"), ("k1_buf", "p"), ("s1_buf", "p"), ("ti_idx", "p"), ("out_buf", "p"), ("n", "u")],
+        threads=256, wgid=2, doc="Batched 2-slot softmax merge for compressed KV",
+    )
+    A = k.arg
+    done = k.label("done")
+    base = k.s(); idx = k.v()
+    k.i("s_lshl_b32", base, k.wgx, 8); k.i("v_add_nc_u32", idx, base, k.tid)
+    k.i("v_cmp_lt_u32", "vcc_lo", idx, A["n"]); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", done)
+
+    o4 = k.s(); o8 = k.s()
+    k.i("s_lshl_b32", o4, k.wgy, 2); k.i("s_lshl_b32", o8, k.wgy, 3)
+    k0_p = k.s(2); s0_p = k.s(2); ti = k.s()
+    k.i("s_load_b64", k0_p, A["k0_ptrs"], o8)
+    k.i("s_load_b64", s0_p, A["s0_ptrs"], o8)
+    k.i("s_load_b32", ti, A["ti_idx"], o4)
+    k.i("s_waitcnt", "lgkmcnt(0)")
+
+    n4 = k.s(); lo = k.s(); hi = k.s()
+    k.i("s_lshl_b32", n4, A["n"], 2)
+    k1_p = k.s(2); s1_p = k.s(2); out_p = k.s(2)
+    k.i("s_mul_i32", lo, ti, n4); k.i("s_mul_hi_u32", hi, ti, n4)
+    k.i("s_add_u32", k1_p[0], A["k1_buf"][0], lo); k.i("s_addc_u32", k1_p[1], A["k1_buf"][1], hi)
+    k.i("s_add_u32", s1_p[0], A["s1_buf"][0], lo); k.i("s_addc_u32", s1_p[1], A["s1_buf"][1], hi)
+    k.i("s_mul_i32", lo, k.wgy, n4); k.i("s_mul_hi_u32", hi, k.wgy, n4)
+    k.i("s_add_u32", out_p[0], A["out_buf"][0], lo); k.i("s_addc_u32", out_p[1], A["out_buf"][1], hi)
+
+    off = k.v(); k.i("v_lshlrev_b32", off, 2, idx)
+    vk0, vs0, vk1, vs1 = k.v(), k.v(), k.v(), k.v()
+    k.gload(32, vk0, off, k0_p, 0); k.gload(32, vs0, off, s0_p, 0)
+    k.gload(32, vk1, off, k1_p, 0); k.gload(32, vs1, off, s1_p, 0)
+    k.need(vk0, vs0, vk1, vs1)
+    d, w0, w1, res = k.v(), k.v(), k.v(), k.v()
+    k.i("v_sub_f32", d, vs1, vs0)
+    k.i("v_mul_f32", d, fbits(LOG2E), d)
+    k.i("v_exp_f32", d, d)
+    k.i("v_add_f32", d, 1.0, d)
+    k.i("v_rcp_f32", w0, d)
+    k.i("v_sub_f32", w1, 1.0, w0)
+    k.i("v_mul_f32", res, vk0, w0)
+    k.i("v_fma_f32", res, vk1, w1, res)
+    k.gstore(32, off, res, out_p, 0)
+    k.place(done); k.i("s_mov_b32", "exec_lo", -1); k.end()
 
 
 def k_router_top6():

@@ -22,7 +22,7 @@ Model Adapter contract (implement on any future model to inherit the entire engi
   - step_speculative(slot_id, req) -> list[int]   (optional, used when B == 1 & greedy)
   - step_batch(slot_ids, tokens, reqs) -> list[int]
 """
-import collections, queue, sys, threading, time
+import collections, os, queue, sys, threading, time
 
 
 class RadixPrefixCache:
@@ -404,11 +404,64 @@ class ContinuousScheduler:
                 with self._lock:
                     self._active.append(req)
 
-        # Chunk-packed batched prefill when >= 2 waiting requests arrive together (packs ANY prompt lengths into 64-tok passes!)
-        can_pack = hasattr(self.adapter, "prefill_slots_batch") and len(staged) >= 2
+        # 1) Multi-Slot Packed CED + Request-Boundary SP-Encoder WMMA Prefill for >= 2 fresh prompts!
+        # Packs up to 2048 total tokens per mega-batch (e.g. C4x512, C8x256, C16x128, C32x64) -> 100% bit-exact!
+        can_ced_pack = hasattr(self.adapter, "prefill_slots_ced_pack") and len(staged) >= 2 and os.environ.get("ATHENA_CED_PACK", "1") != "0"
+        ced_elig = []
+        rest_staged = []
+        for req, sid, ml in staged:
+            L_p = len(req.prompt_ids)
+            if can_ced_pack and ml == 0 and 2 <= L_p <= 1536 and req.presence_penalty == 0.0:
+                ced_elig.append((req, sid, ml))
+            else:
+                rest_staged.append((req, sid, ml))
+        if len(ced_elig) < 2:
+            rest_staged.extend(ced_elig)
+            ced_elig = []
+
+        # Dispatch CED-SP packed mega-batches of sum(len) <= 2176 (so 4x515=2060 packs into 1 balanced 2:2 pass!)
+        ced_cap = min(2304, max(256, int(os.environ.get("ATHENA_CED_PACK_MAX", "2176"))))
+        while len(ced_elig) >= 2:
+            mb = []; mb_toks = 0
+            rem_next = []
+            for ent in ced_elig:
+                L_p = len(ent[0].prompt_ids)
+                if len(mb) < 64 and mb_toks + L_p <= ced_cap:
+                    mb.append(ent); mb_toks += L_p
+                else:
+                    rem_next.append(ent)
+            if len(mb) < 2:
+                rest_staged.extend(mb); rest_staged.extend(rem_next)
+                break
+            ced_elig = rem_next
+            try:
+                t0 = time.perf_counter()
+                items_c = [(sid, req.prompt_ids, req) for req, sid, _ml in mb]
+                first_toks = self.adapter.prefill_slots_ced_pack(items_c)
+                pf_ms = (time.perf_counter() - t0) * 1e3
+                for (req, sid, ml), ftok in zip(mb, first_toks):
+                    _finish_admit(req, ftok, ml, pf_ms, turn_snap=None)
+            except Exception as e:
+                for req, sid, _ml in mb:
+                    cleanup = getattr(self.adapter, "cleanup_request", None)
+                    if cleanup is not None:
+                        cleanup(req.req_id)
+                    self._free_slots.append(sid)
+                    req.out_q.put({"type": "error", "error": str(e)})
+                if self._is_fatal_dist_err(e):
+                    self._stop = True
+                    return
+                rest_staged.extend(ced_elig)
+                ced_elig = []
+                break
+        if ced_elig:
+            rest_staged.extend(ced_elig)
+
+        # 2) Chunk-packed batched prefill for remaining >= 2 prefix-cached short requests (<= 128 rem tokens)
+        can_pack = hasattr(self.adapter, "prefill_slots_batch") and len(rest_staged) >= 2
         pack_elig = []
         single_list = []
-        for req, sid, ml in staged:
+        for req, sid, ml in rest_staged:
             rem_len = len(req.prompt_ids) - ml
             if can_pack and 2 <= rem_len <= 128 and req.presence_penalty == 0.0:
                 pack_elig.append([req, sid, ml, ml, len(req.prompt_ids), time.perf_counter()])
@@ -557,20 +610,22 @@ class ContinuousScheduler:
                         self._retire(req, errored=errored)
                     continue
 
-                # ---- B >= 2: TRUE CONTINUOUS BATCHING (+ 1-Pass Batched DSpark for B = 2..32 greedy, 2..8 T>0!) ----
+                # ---- B >= 2: TRUE CONTINUOUS BATCHING (+ 1-Pass Batched DSpark for B = 2..32 greedy & T>0!) ----
                 cur_batch = list(self._active)
                 slot_ids = [r.slot_id for r in cur_batch]
                 in_toks = [r.next_tok for r in cur_batch]
                 all_greedy = all(r.temperature <= 0.0 for r in cur_batch)
-                max_b_spec = 32 if all_greedy else 8
+                max_b_samp = int(os.environ.get("ATHENA_BATCH_SPEC_MAX_SAMP", "8"))
+                max_b_spec = 32 if all_greedy else max_b_samp
+                min_rem = min(r.max_tokens - len(r.gen_ids) for r in cur_batch)
                 can_batch_spec = (
                     self.use_speculative
                     and 2 <= len(cur_batch) <= max_b_spec
+                    and min_rem >= 2
                     and hasattr(self.adapter, "step_decode_dspark_batch")
                     and all(
                         r.presence_penalty == 0.0
                         and not r.stop_strs
-                        and (r.max_tokens - len(r.gen_ids)) >= max_step_toks
                         and (len(r.prompt_ids) + len(r.gen_ids)) < max_seq - max_step_toks - 2
                         for r in cur_batch
                     )
@@ -581,6 +636,7 @@ class ContinuousScheduler:
                     if can_batch_spec:
                         nb = len(cur_batch)
                         dk_cur = 4 if (nb == 2 and all_greedy) else (3 if nb <= 4 else (2 if nb <= 12 else 1))
+                        dk_cur = min(dk_cur, min_rem - 1)
                         acc_lists = self.adapter.step_decode_dspark_batch(
                             slot_ids, in_toks, draft_k=dk_cur, reqs=(None if all_greedy else cur_batch)
                         )

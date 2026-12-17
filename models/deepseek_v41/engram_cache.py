@@ -15,7 +15,10 @@ page faults. Legacy 2-bit tables (packed shape (N,2)) remain supported by the lo
 """
 import collections
 import ctypes
+import errno
+import mmap
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
@@ -24,9 +27,13 @@ try:
     _MLOCK = _LIBC.mlock
     _MLOCK.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     _MLOCK.restype = ctypes.c_int
+    _PREAD = _LIBC.pread
+    _PREAD.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
+    _PREAD.restype = ctypes.c_ssize_t
 except Exception:
     _LIBC = None
     _MLOCK = None
+    _PREAD = None
 
 
 def _mlock_arrays(arrays, what="engram"):
@@ -265,6 +272,19 @@ class EngramWeightTable:
 
     def __init__(self, path, data_offset, shape, workers=32, cache_rows=None):
         self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
+        except OSError:
+            pass
+        want_od = (os.environ.get("ATHENA_ENGRAM_ODIRECT", "1") != "0") and (_PREAD is not None)
+        self.fd_od = -1
+        if want_od and hasattr(os, "O_DIRECT"):
+            try:
+                self.fd_od = os.open(path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+            except OSError:
+                self.fd_od = -1
+        self._od_min_rows = int(os.environ.get("ATHENA_ENGRAM_ODIRECT_MIN_ROWS", "192"))
+        self._tls = threading.local()
         self.base = int(data_offset)
         self.shape = tuple(int(s) for s in shape)
         self.n_rows = self.shape[0]
@@ -280,10 +300,55 @@ class EngramWeightTable:
         self.misses = 0
         self._pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="engram-w")
 
+    def _od_buf(self, need):
+        mm = getattr(self._tls, "mm", None)
+        if mm is None or len(mm) < need:
+            sz = max(8192, (need + 4095) & ~4095)
+            mm = mmap.mmap(-1, sz)
+            arr = np.frombuffer(mm, dtype=np.uint8)
+            self._tls.mm = mm
+            self._tls.arr = arr
+            self._tls.ptr = arr.ctypes.data
+        return self._tls.arr, self._tls.ptr
+
+    def _read_group_od(self, args):
+        offs, out, i0 = args
+        fd = self.fd_od
+        rb = self.row_bytes
+        arr, ptr = self._od_buf(rb + 8192)
+        for j, o in enumerate(offs):
+            a = o & ~4095
+            pad = o - a
+            ln = ((pad + rb) + 4095) & ~4095
+            got = 0
+            while got < pad + rb:
+                r = _PREAD(fd, ptr + got, ln - got, a + got)
+                if r < 0:
+                    e = ctypes.get_errno()
+                    if e == errno.EINTR:
+                        continue
+                    raise OSError(e, f"engram O_DIRECT pread failed off={o}")
+                if r == 0:
+                    break
+                got += r
+            out[i0 + j] = arr[pad:pad + rb]
+
     def _read_group(self, offs):
         fd = self.fd
         rb = self.row_bytes
         return b"".join(os.pread(fd, rb, o) for o in offs)
+
+    def _read_rows_into(self, offs, out):
+        n = len(offs)
+        if self.fd_od >= 0 and n >= self._od_min_rows:
+            n_tasks = min(n, self.workers)
+            gs = (n + n_tasks - 1) // n_tasks
+            tasks = [(offs[i:i + gs], out, i) for i in range(0, n, gs)]
+            for _ in self._pool.map(self._read_group_od, tasks):
+                pass
+            return
+        raw = self._read_rows(offs)
+        out[:] = np.frombuffer(raw, dtype=np.uint8).reshape(n, self.row_bytes)
 
     def _read_rows(self, offs):
         n = len(offs)
@@ -315,8 +380,8 @@ class EngramWeightTable:
         cache = self._cache
         if cache is None:
             offs = (self.base + uniq * rb).tolist()
-            raw = self._read_rows(offs)
-            out = np.frombuffer(raw, dtype=np.uint8).reshape(nu, rb)
+            out = np.empty((nu, rb), dtype=np.uint8)
+            self._read_rows_into(offs, out)
         else:
             out = np.empty((nu, rb), dtype=np.uint8)
             miss_pos = []
@@ -333,8 +398,8 @@ class EngramWeightTable:
                     self.misses += 1
             if miss_ids:
                 offs = [self.base + rid * rb for rid in miss_ids]
-                raw = self._read_rows(offs)
-                arr = np.frombuffer(raw, dtype=np.uint8).reshape(len(offs), rb)
+                arr = np.empty((len(offs), rb), dtype=np.uint8)
+                self._read_rows_into(offs, arr)
                 out[miss_pos] = arr
                 for rid, row in zip(miss_ids, arr):
                     cache[rid] = row.tobytes()

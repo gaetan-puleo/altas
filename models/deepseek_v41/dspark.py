@@ -10,6 +10,47 @@ Optimizations (combining Athena saturated ASM + ds41x tricks):
 import ctypes, math, os, struct, sys, time
 import numpy as np
 from athena_kfd import MEM_CACHED
+try:
+    from verify import _flib as _DS_FLIB, _KfdQueue as _DsKfdQueue, _KfdKernel as _DsKfdKernel
+except Exception:
+    _DS_FLIB = _DsKfdQueue = _DsKfdKernel = None
+
+
+class _DsMdBufs(ctypes.Structure):
+    _fields_ = [
+        ("me_w", ctypes.c_void_p), ("me_s", ctypes.c_void_p), ("me_x", ctypes.c_void_p), ("me_y", ctypes.c_void_p),
+        ("me_w2", ctypes.c_void_p), ("me_s2", ctypes.c_void_p), ("me_x2", ctypes.c_void_p), ("me_y2", ctypes.c_void_p),
+        ("wm_a", ctypes.c_void_p), ("wm_w", ctypes.c_void_p), ("wm_s", ctypes.c_void_p), ("wm_c", ctypes.c_void_p),
+        ("wm_m", ctypes.c_void_p),
+        ("wm_a2", ctypes.c_void_p), ("wm_w2", ctypes.c_void_p), ("wm_s2", ctypes.c_void_p), ("wm_c2", ctypes.c_void_p),
+        ("wm_m2", ctypes.c_void_p),
+        ("p8_w", ctypes.c_void_p), ("p8_s", ctypes.c_void_p), ("p8_x", ctypes.c_void_p), ("p8_y", ctypes.c_void_p),
+        ("p8_t", ctypes.c_void_p),
+        ("p8_w2", ctypes.c_void_p), ("p8_s2", ctypes.c_void_p), ("p8_x2", ctypes.c_void_p), ("p8_y2", ctypes.c_void_p),
+        ("p8_t2", ctypes.c_void_p),
+        ("va_xn", ctypes.c_uint64), ("va_ex_bf", ctypes.c_uint64), ("va_eh1", ctypes.c_uint64), ("va_eh3", ctypes.c_uint64),
+        ("va_eha", ctypes.c_uint64), ("va_eha_bf", ctypes.c_uint64), ("va_eo", ctypes.c_uint64),
+    ]
+
+
+_C_DS_BATCH_MOE = None
+if _DS_FLIB is not None and _DsKfdQueue is not None and _DsKfdKernel is not None:
+    try:
+        _db_fn = _DS_FLIB.c_dspark_batch_moe
+        _db_fn.argtypes = [
+            ctypes.POINTER(_DsKfdQueue), ctypes.POINTER(_DsKfdKernel), ctypes.POINTER(_DsMdBufs),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64,
+        ]
+        _db_fn.restype = ctypes.c_int
+        _C_DS_BATCH_MOE = _db_fn
+    except AttributeError:
+        _C_DS_BATCH_MOE = None
 
 
 def _fbits(x):
@@ -849,15 +890,15 @@ class DSparkDrafter:
         return (drafts, confs) if return_confs else drafts
 
     def _ensure_batch(self):
-        """Lazily allocate batched DSpark buffers for B = 2..16 simultaneous conversations (N_ds <= 80)."""
+        """Lazily allocate batched DSpark buffers for B = 2..32 simultaneous conversations (N_ds <= 160)."""
         if getattr(self, "_b_ready", False):
             return
         m, g, hp = self.m, self.g, self.m.hp
         dim, hd, inter, hc = hp["dim"], hp["head_dim"], hp["moe_inter"], hp["hc"]
         lnh, log_, ol, ql = m.local_nh, m.local_og, hp["o_lora"], hp["q_lora"]
-        MAX_B = 16
-        MAX_N = MAX_B * self.block_size  # 80
-        MS = MAX_N * self.top_k          # 240
+        MAX_B = 32
+        MAX_N = MAX_B * self.block_size  # 160
+        MS = MAX_N * self.top_k          # 480
 
         self.b_h0 = g.alloc((MAX_N, hc, dim), np.float32, MEM_CACHED)
         self.b_h1 = g.alloc((MAX_N, hc, dim), np.float32, MEM_CACHED)
@@ -869,7 +910,8 @@ class DSparkDrafter:
         self.b_hc_part = g.alloc((MAX_N, 24, 8), np.float32, MEM_CACHED)
         self.b_x = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
         self.b_xn = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
-        self.b_xbf = g.alloc(max(128 * dim, MAX_N * lnh * hd), np.uint16, MEM_CACHED)
+        self.b_xn_hd = g.alloc((64, dim), np.float32, MEM_CACHED)
+        self.b_xbf = g.alloc(max(256 * dim, MAX_N * lnh * hd), np.uint16, MEM_CACHED)
         self.b_ao_bf = g.alloc((MAX_N, lnh * hd), np.uint16, MEM_CACHED)
         self.b_qr = g.alloc((MAX_N, ql), np.float32, MEM_CACHED)
         self.b_qrn = g.alloc((MAX_N, ql), np.float32, MEM_CACHED)
@@ -879,7 +921,7 @@ class DSparkDrafter:
         self.b_ao = g.alloc((MAX_N, lnh, hd), np.float32, MEM_CACHED)
         self.b_woa = g.alloc((MAX_N, log_, ol), np.float32, MEM_CACHED)
         self.b_sub = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
-        self.b_gate = g.alloc((MAX_N, self.n_experts), np.float32, MEM_CACHED)
+        self.b_gate = g.alloc((max(256, MAX_N), self.n_experts), np.float32, MEM_CACHED)
         self.b_sh1 = g.alloc((MAX_N, m.local_inter), np.float32, MEM_CACHED)
         self.b_sh3 = g.alloc((MAX_N, m.local_inter), np.float32, MEM_CACHED)
         self.b_sha = g.alloc((MAX_N, m.local_inter), np.float32, MEM_CACHED)
@@ -893,7 +935,7 @@ class DSparkDrafter:
         self.b_idxs = g.alloc((MAX_N, self.idx_stride), np.int32, MEM_CACHED)
         self.b_n_idxs = g.alloc(MAX_N, np.uint32, MEM_CACHED)
 
-        # Batched MoE scratch (MS = 240)
+        # Batched MoE scratch (MS = 480)
         self.b_gidx = g.alloc(MS, np.uint32, MEM_CACHED)
         self.b_ex_bf = g.alloc((MS, dim), np.uint16, MEM_CACHED)
         self.b_eh1 = g.alloc((MS, inter), np.float32, MEM_CACHED)
@@ -933,8 +975,8 @@ class DSparkDrafter:
         self.b_wm_c2 = g.alloc(MS, np.uint64, MEM_CACHED)
         self.b_wm_m2 = g.alloc(MS, np.uint32, MEM_CACHED)
 
-        # Draft head + batched Markov + batched feed_main buffers
-        self.b_logits = g.alloc((128, m.local_vocab), np.float32, MEM_CACHED)
+        # Position-packed draft head (<= 64 active rows!) + batched Markov + batched feed_main buffers
+        self.b_logits = g.alloc((64, m.local_vocab), np.float32, MEM_CACHED)
         self.b_mk_e = g.alloc((MAX_B, 256), np.float32, MEM_CACHED)
         self.b_mk_ridx = g.alloc(MAX_B, np.uint32, MEM_CACHED)
         self.b_fm0 = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
@@ -942,6 +984,45 @@ class DSparkDrafter:
         self.b_fm2 = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
         self.b_fm_out = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
         self.b_fm_tmp = g.alloc((MAX_N, dim), np.float32, MEM_CACHED)
+        self._c_db_ok = False
+        if _C_DS_BATCH_MOE is not None:
+            _dkn = (
+                "k_mxfp4_w1w3_me", "k_mxfp4_w2_me", "k_wmma_mxfp4_v3_me",
+                "k_p8_5120_t2_me", "k_p8_5120_t3_me", "k_p8_5120_t4_me",
+                "k_p8_2304_t2_me", "k_p8_2304_t3_me", "k_p8_2304_t4_me",
+                "k_swiglu", "k_f32_to_bf16", "k_reduce_tok_w_f32", "k_gather_rows_bf16",
+            )
+            if all(kn in g.kernels for kn in _dkn):
+                self._c_db_ks = (_DsKfdKernel * 13)()
+                for idx_k, kn in enumerate(_dkn):
+                    kk = g.kernels[kn]
+                    self._c_db_ks[idx_k] = _DsKfdKernel(
+                        kk.pgm, kk.pgm_lo, kk.pgm_hi, kk.rsrc1, kk.rsrc2_eff, kk.rsrc3,
+                        kk.lds, kk.kernarg_size, kk.kcp, 0,
+                    )
+                self._c_db_q = _DsKfdQueue(
+                    ring=g._ring_va, rptr=g._gart_va, wptr=g._gart_va + 64,
+                    doorbell=ctypes.addressof(g._doorbell),
+                    karg_base=g._karg_va, karg_va=g._karg_va,
+                    put=0, committed=0, rmask=g._rmask, koff=0, karg_sz=g._karg_sz,
+                    open=0, code_dirty=0,
+                    st_pgm=0, st_rsrc1=0, st_rsrc2=0, st_rsrc3=0, st_bx=0, st_by=0, st_bz=0, st_valid=0,
+                )
+                self._c_db_bufs = _DsMdBufs(
+                    self.b_me_w.ctypes.data, self.b_me_s.ctypes.data, self.b_me_x.ctypes.data, self.b_me_y.ctypes.data,
+                    self.b_me_w2.ctypes.data, self.b_me_s2.ctypes.data, self.b_me_x2.ctypes.data, self.b_me_y2.ctypes.data,
+                    self.b_wm_a.ctypes.data, self.b_wm_w.ctypes.data, self.b_wm_s.ctypes.data, self.b_wm_c.ctypes.data,
+                    self.b_wm_m.ctypes.data,
+                    self.b_wm_a2.ctypes.data, self.b_wm_w2.ctypes.data, self.b_wm_s2.ctypes.data, self.b_wm_c2.ctypes.data,
+                    self.b_wm_m2.ctypes.data,
+                    self.b_p8_w.ctypes.data, self.b_p8_s.ctypes.data, self.b_p8_x.ctypes.data, self.b_p8_y.ctypes.data,
+                    self.b_p8_t.ctypes.data,
+                    self.b_p8_w2.ctypes.data, self.b_p8_s2.ctypes.data, self.b_p8_x2.ctypes.data, self.b_p8_y2.ctypes.data,
+                    self.b_p8_t2.ctypes.data,
+                    self.b_xn.ctypes.data, self.b_ex_bf.ctypes.data, self.b_eh1.ctypes.data, self.b_eh3.ctypes.data,
+                    self.b_eha.ctypes.data, self.b_eha_bf.ctypes.data, self.b_eo.ctypes.data,
+                )
+                self._c_db_ok = True
         self._b_graphs = {}
         self._b_ready = True
 
@@ -1017,14 +1098,23 @@ class DSparkDrafter:
             g.launch("k_hc_sinkhorn_sk8", (N, 1, 1), (32, 1, 1),
                      [self.b_hc_part, self.b_rsq, blk["hc_ffn_scale"], blk["hc_ffn_base"], self.b_pre0, self.b_post, self.b_comb, hc_b])
             g.launch("k_rmsnorm", (N, 1, 1), (256, 1, 1), [self.b_x, blk["ffn_norm"], self.b_xn, dim, eps_b]); g.barrier()
-            for c0, c1 in gt_chunks:
-                ck = c1 - c0
-                g.launch(f"k_bf16_gemv_t{ck}" if ck >= 2 else "k_bf16_gemv", ((self.n_experts + 3) // 4, 1, 1), (128, 1, 1),
-                         [blk["gate_w"], self.b_xn[c0:], self.b_gate[c0:], self.n_experts, dim])
+            g.launch("k_f32_to_bf16", ((N * dim + 511) // 512, 1, 1), (256, 1, 1), [self.b_xn, self.b_xbf, N * dim]); g.barrier()
+            if N >= 13:
+                if "k_wmma_bf16_m64n16" in g.kt:
+                    g.launch("k_wmma_bf16_m64n16", ((self.n_experts + 15) // 16, (N + 63) // 64, 1), (128, 1, 1),
+                             [self.b_xbf, blk["gate_w"], self.b_gate, N, self.n_experts, dim])
+                else:
+                    g.launch("k_wmma_bf16_gemm", ((self.n_experts + 127) // 128, (N + 127) // 128, 1), (256, 1, 1),
+                             [self.b_xbf, blk["gate_w"], self.b_gate, N, self.n_experts, dim])
+            else:
+                for c0, c1 in gt_chunks:
+                    ck = c1 - c0
+                    g.launch(f"k_bf16_gemv_t{ck}" if ck >= 2 else "k_bf16_gemv", ((self.n_experts + 3) // 4, 1, 1), (128, 1, 1),
+                             [blk["gate_w"], self.b_xn[c0:], self.b_gate[c0:], self.n_experts, dim])
             gr_gate = g.graph_end()
 
             g.graph_begin()
-            fp8_v3(blk["sh_w1"], self.b_xn, self.b_sh1, convert_x=True)
+            fp8_v3(blk["sh_w1"], self.b_xn, self.b_sh1, convert_x=False)
             fp8_v3(blk["sh_w3"], self.b_xn, self.b_sh3, convert_x=False); g.barrier()
             g.launch("k_swiglu", ((N * m.local_inter + 255) // 256, 1, 1), (256, 1, 1), [self.b_sh1, self.b_sh3, self.b_sha, N * m.local_inter, lim_b, _fbits(1.0)]); g.barrier()
             fp8_v3(blk["sh_w2"], self.b_sha, self.b_sub, convert_x=True); g.barrier()
@@ -1044,18 +1134,7 @@ class DSparkDrafter:
         g.launch("k_rmsnorm", (N, 1, 1), (256, 1, 1), [self.b_x, self.final_norm, self.b_xn, dim, eps_b])
         gr_pre = g.graph_end()
 
-        g.graph_begin()
-        if B_s <= 3:
-            for b in range(B_s):
-                g.launch("k_head_i4_t5", ((m.local_vocab + 15) // 16, 1, 1), (128, 1, 1),
-                         [self.head_i4, self.head_sc4, self.b_xn[b * BLK:], self.b_logits[b * BLK:], m.local_vocab, dim])
-        else:
-            g.launch("k_f32_to_bf16", ((N * dim + 511) // 512, 1, 1), (256, 1, 1), [self.b_xn, self.b_xbf, N * dim]); g.barrier()
-            g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, 1, 1), (256, 1, 1),
-                     [self.b_xbf, m.head_w, self.b_logits, 128, m.local_vocab, dim])
-        gr_head = g.graph_end()
-
-        self._b_graphs[B_s] = (blk_grs, gr_pre, gr_head)
+        self._b_graphs[B_s] = (blk_grs, gr_pre)
         return self._b_graphs[B_s]
 
     @staticmethod
@@ -1140,6 +1219,10 @@ class DSparkDrafter:
             return [self.draft(last_tokens[0], sl0.pos - 1, pmin=0.0 if pcum > 0.0 else pmin, max_k=draft_k, pcum=pcum)]
         self._ensure_batch()
         m, g, hp = self.m, self.g, self.m.hp
+        _sp = (os.environ.get("ATHENA_DSB_SUBPROF", "0") == "1" and self.rank == 0)
+        if _sp:
+            _t0 = time.perf_counter()
+            _dt = {"prep": 0.0, "attn": 0.0, "ar1": 0.0, "moe": 0.0, "ar2": 0.0, "head": 0.0, "mk": 0.0}
         dim, hd, inter, hc = hp["dim"], hp["head_dim"], hp["moe_inter"], hp["hc"]
         lnh, log_, ol, ql = m.local_nh, m.local_og, hp["o_lora"], hp["q_lora"]
         win = hp["window"]; BLK = self.block_size
@@ -1171,135 +1254,179 @@ class DSparkDrafter:
         self.b_pos[:N] = pos_list
         self.b_wpos[:N] = wpos_list
 
-        blk_grs, gr_pre, gr_head = self._get_b_graphs(B_s)
+        blk_grs, gr_pre = self._get_b_graphs(B_s)
         nb_ar = N * dim * 2
+        if _sp: _dt["prep"] += time.perf_counter() - _t0
 
         for s_idx, (blk, (gr_attn, gr_gate, gr_sh, gr_post)) in enumerate(zip(self.blocks, blk_grs)):
-            self.b_kv0_p[s_idx, :N] = [sl.ds_win_kv[s_idx].ctypes.data for sl in slots for _ in range(BLK)]
+            if _sp: _ta = time.perf_counter()
+            self.b_kv0_p[s_idx, :N] = [sl._ds_win_ptrs[s_idx] for sl in slots for _ in range(BLK)]
             # 1. Prebuilt PM4 Graph: HC attn + QKV + RoPE + Attention + wo_a + wo_b + BF16 pack!
             g.graph_launch(gr_attn)
             if W > 1:
                 g.finish()
+                if _sp: _tb = time.perf_counter(); _dt["attn"] += _tb - _ta
                 m.link.exchange_raw(self._b_tx_mv[:nb_ar], self._b_rx_mv[:nb_ar])
+                if _sp: _dt["ar1"] += time.perf_counter() - _tb
             else:
                 g.barrier()
+                if _sp: _dt["attn"] += time.perf_counter() - _ta
 
-            # 2. Overlapped FFN: gr_gate -> submit -> gr_sh immediately behind while CPU routes top-3!
+            # 2. Overlapped FFN: gr_gate -> submit -> gr_sh immediately behind while C routes & emits MoE!
+            if _sp: _ta = time.perf_counter()
             g.graph_launch(gr_gate)
             fence_r = g.submit()
             g.graph_launch(gr_sh)
             g._kick()
             g.wait(fence_r)
 
-            gl = self.b_gate[:N]
-            sp = np.maximum(gl, 0.0) + np.log1p(np.exp(-np.abs(gl)))
-            sc = np.sqrt(sp)
-            top_e = np.argpartition(-(sc + blk["gate_b"][None, :]), self.top_k - 1, axis=-1)[:, :self.top_k]
-            tw = np.take_along_axis(sc, top_e, axis=-1)
-            tw = (tw / (np.sum(tw, axis=-1, keepdims=True) + 1e-20)) * hp["route_scale"]
+            c_db_done = False
+            if self._c_db_ok:
+                cq = self._c_db_q
+                cq.put = g._put; cq.committed = g._committed; cq.koff = g._koff
+                cq.open = 1 if g._open else 0; cq.code_dirty = 1 if g.code_dirty else 0
+                st = g._state
+                if st:
+                    cq.st_valid = 1
+                    cq.st_pgm, cq.st_rsrc1, cq.st_rsrc2, cq.st_rsrc3, cq.st_bx, cq.st_by, cq.st_bz = st
+                else:
+                    cq.st_valid = 0
+                rc_db = _C_DS_BATCH_MOE(
+                    ctypes.byref(cq), self._c_db_ks, ctypes.byref(self._c_db_bufs),
+                    self.b_gate.ctypes.data, blk["gate_b"].ctypes.data, blk["slot_ptrs"].ctypes.data,
+                    self.b_tok_cnt.ctypes.data, self.b_tok_map.ctypes.data, self.b_tok_w.ctypes.data,
+                    self.b_gidx.ctypes.data,
+                    N, self.n_experts, self.top_k, float(hp["route_scale"]),
+                    dim, inter, lim_b,
+                    self.b_gidx.ctypes.data, self.b_sub.ctypes.data,
+                    self.b_tok_map.ctypes.data, self.b_tok_w.ctypes.data, self.b_tok_cnt.ctypes.data,
+                    self.b_tx_bf.ctypes.data if W > 1 else 0,
+                )
+                if rc_db == 0:
+                    g._put = cq.put; g._committed = cq.committed; g._koff = cq.koff
+                    g._open = bool(cq.open); g.code_dirty = bool(cq.code_dirty)
+                    if cq.st_valid:
+                        g._state = (cq.st_pgm, cq.st_rsrc1, cq.st_rsrc2, cq.st_rsrc3, cq.st_bx, cq.st_by, cq.st_bz)
+                    if W > 1:
+                        g.finish()
+                        if _sp: _tb = time.perf_counter(); _dt["moe"] += _tb - _ta
+                        m.link.exchange_raw(self._b_tx_mv[:nb_ar], self._b_rx_mv[:nb_ar])
+                        if _sp: _dt["ar2"] += time.perf_counter() - _tb
+                    elif _sp:
+                        _dt["moe"] += time.perf_counter() - _ta
+                    c_db_done = True
 
-            flat_t = np.repeat(np.arange(N, dtype=np.int32), self.top_k)
-            flat_e = top_e.reshape(-1).astype(np.int32)
-            flat_w = tw.reshape(-1).astype(np.float32)
-            mask = (flat_e % W) == R if W > 1 else np.ones(len(flat_e), dtype=bool)
-            le, lt, lw = flat_e[mask], flat_t[mask], flat_w[mask]
+            if not c_db_done:
+                gl = self.b_gate[:N]
+                sp = np.maximum(gl, 0.0) + np.log1p(np.exp(-np.abs(gl)))
+                sc = np.sqrt(sp)
+                top_e = np.argpartition(-(sc + blk["gate_b"][None, :]), self.top_k - 1, axis=-1)[:, :self.top_k]
+                tw = np.take_along_axis(sc, top_e, axis=-1)
+                tw = (tw / (np.sum(tw, axis=-1, keepdims=True) + 1e-20)) * hp["route_scale"]
 
-            if len(le):
-                order = np.argsort(le, kind="stable"); le, lt, lw = le[order], lt[order], lw[order]
-                uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
-                n_all = len(lt)
-                ord_t = np.argsort(lt, kind="stable"); lt_s = lt[ord_t]
-                t_cnt = np.bincount(lt_s, minlength=N).astype(np.uint32); t_cnt_i = t_cnt.astype(np.int64)
-                pos_in_tok = np.arange(n_all, dtype=np.int64) - np.repeat(np.cumsum(t_cnt_i) - t_cnt_i, t_cnt_i)
-                t_map = np.zeros((N, 8), dtype=np.uint32); t_w = np.zeros((N, 8), dtype=np.float32)
-                t_map[lt_s, pos_in_tok] = ord_t.astype(np.uint32); t_w[lt_s, pos_in_tok] = lw[ord_t]
-                self.b_tok_cnt[:N] = t_cnt; self.b_tok_map[:N] = t_map; self.b_tok_w[:N] = t_w
+                flat_t = np.repeat(np.arange(N, dtype=np.int32), self.top_k)
+                flat_e = top_e.reshape(-1).astype(np.int32)
+                flat_w = tw.reshape(-1).astype(np.float32)
+                mask = (flat_e % W) == R if W > 1 else np.ones(len(flat_e), dtype=bool)
+                le, lt, lw = flat_e[mask], flat_t[mask], flat_w[mask]
 
-                lt_list = lt.tolist()
-                has_wmma = any(c >= 5 for c in counts.tolist())
-                if has_wmma:
-                    self.b_gidx[:n_all] = lt
-                    g.launch("k_gather_rows_bf16", ((dim + 1023) // 1024, n_all, 1), (256, 1, 1), [self.b_xn, self.b_gidx, self.b_ex_bf, dim]); g.barrier()
+                if len(le):
+                    order = np.argsort(le, kind="stable"); le, lt, lw = le[order], lt[order], lw[order]
+                    uniq_e, starts, counts = np.unique(le, return_index=True, return_counts=True)
+                    n_all = len(lt)
+                    ord_t = np.argsort(lt, kind="stable"); lt_s = lt[ord_t]
+                    t_cnt = np.bincount(lt_s, minlength=N).astype(np.uint32); t_cnt_i = t_cnt.astype(np.int64)
+                    pos_in_tok = np.arange(n_all, dtype=np.int64) - np.repeat(np.cumsum(t_cnt_i) - t_cnt_i, t_cnt_i)
+                    t_map = np.zeros((N, 8), dtype=np.uint32); t_w = np.zeros((N, 8), dtype=np.float32)
+                    t_map[lt_s, pos_in_tok] = ord_t.astype(np.uint32); t_w[lt_s, pos_in_tok] = lw[ord_t]
+                    self.b_tok_cnt[:N] = t_cnt; self.b_tok_map[:N] = t_map; self.b_tok_w[:N] = t_w
 
-                xn_b = self.b_xn.ctypes.data; ex_b = self.b_ex_bf.ctypes.data
-                e1_b = self.b_eh1.ctypes.data; e3_b = self.b_eh3.ctypes.data
-                ea_b = self.b_eha.ctypes.data; eab_b = self.b_eha_bf.ctypes.data; eo_b = self.b_eo.ctypes.data
-                w_l=[]; s_l=[]; x_l=[]; y_l=[]; w2_l=[]; s2_l=[]; x2_l=[]; y2_l=[]
-                wa_l=[]; ww_l=[]; ws_l=[]; wc_l=[]; wm_l=[]
-                wa2_l=[]; ww2_l=[]; ws2_l=[]; wc2_l=[]; wm2_l=[]
-                p8_by = {2: [], 3: [], 4: []}; wm_big = []
-                exps_d = blk["experts"]
-                for eid, s0, cnt in zip(uniq_e.tolist(), starts.tolist(), counts.tolist()):
-                    sl_e = exps_d[eid]
-                    if cnt == 1:
-                        w_l += [sl_e[6], sl_e[8]]; s_l += [sl_e[7], sl_e[9]]
-                        xt = xn_b + lt_list[s0] * dim * 4; x_l += [xt, xt]; y_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]
-                        w2_l.append(sl_e[10]); s2_l.append(sl_e[11]); x2_l.append(ea_b + s0 * inter * 4); y2_l.append(eo_b + s0 * dim * 4)
-                    elif cnt <= 4:
-                        p8_by[cnt].append((sl_e, s0, lt_list[s0:s0 + cnt]))
-                    elif cnt <= 64:
-                        xp = ex_b + s0 * dim * 2
-                        wa_l += [xp, xp]; ww_l += [sl_e[6], sl_e[8]]; ws_l += [sl_e[7], sl_e[9]]
-                        wc_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]; wm_l += [cnt, cnt]
-                        wa2_l.append(eab_b + s0 * inter * 2); ww2_l.append(sl_e[10]); ws2_l.append(sl_e[11])
-                        wc2_l.append(eo_b + s0 * dim * 4); wm2_l.append(cnt)
-                    else:
-                        wm_big.append((sl_e, s0, cnt))
-                n1 = len(w2_l); nw = len(wa2_l)
-                if n1:
-                    self.b_me_w[:2*n1]=w_l; self.b_me_s[:2*n1]=s_l; self.b_me_x[:2*n1]=x_l; self.b_me_y[:2*n1]=y_l
-                    self.b_me_w2[:n1]=w2_l; self.b_me_s2[:n1]=s2_l; self.b_me_x2[:n1]=x2_l; self.b_me_y2[:n1]=y2_l
-                    g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1), [self.b_me_w, self.b_me_s, self.b_me_x, self.b_me_y, inter, dim])
-                if nw:
-                    self.b_wm_a[:2*nw]=wa_l; self.b_wm_w[:2*nw]=ww_l; self.b_wm_s[:2*nw]=ws_l; self.b_wm_c[:2*nw]=wc_l; self.b_wm_m[:2*nw]=wm_l
-                    self.b_wm_a2[:nw]=wa2_l; self.b_wm_w2[:nw]=ww2_l; self.b_wm_s2[:nw]=ws2_l; self.b_wm_c2[:nw]=wc2_l; self.b_wm_m2[:nw]=wm2_l
-                    g.launch("k_wmma_mxfp4_v3_me", ((inter + 63) // 64, 1, 2 * nw), (128, 1, 1), [self.b_wm_a, self.b_wm_w, self.b_wm_s, self.b_wm_c, self.b_wm_m, inter, dim])
-                p8_ranges = []; off1 = off1_t = off2 = off2_t = 0
-                pw_l=[]; ps_l=[]; px_l=[]; py_l=[]; pt_l=[]; pw2_l=[]; ps2_l=[]; px2_l=[]; py2_l=[]; pt2_l=[]
-                for cnt in (2, 3, 4):
-                    jlist = p8_by[cnt]
-                    if not jlist: continue
-                    nj = len(jlist); p8_ranges.append((cnt, off1, 2 * nj, off1_t, off2, nj, off2_t)); seq_c = list(range(cnt))
-                    for sl_e, s0, tc in jlist:
-                        pw_l += [sl_e[6], sl_e[8]]; ps_l += [sl_e[7], sl_e[9]]; px_l += [xn_b, xn_b]
-                        py_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]; pt_l.extend(tc); pt_l.extend(tc)
-                        pw2_l.append(sl_e[10]); ps2_l.append(sl_e[11]); px2_l.append(ea_b + s0 * inter * 4); py2_l.append(eo_b + s0 * dim * 4); pt2_l.extend(seq_c)
-                    off1 += 2 * nj; off1_t += 2 * nj * cnt; off2 += nj; off2_t += nj * cnt
-                if off1:
-                    self.b_p8_w[:off1]=pw_l; self.b_p8_s[:off1]=ps_l; self.b_p8_x[:off1]=px_l; self.b_p8_y[:off1]=py_l; self.b_p8_t[:off1_t]=pt_l
-                    self.b_p8_w2[:off2]=pw2_l; self.b_p8_s2[:off2]=ps2_l; self.b_p8_x2[:off2]=px2_l; self.b_p8_y2[:off2]=py2_l; self.b_p8_t2[:off2_t]=pt2_l
-                    for cnt, o1, n1c, ot1, _, _, _ in p8_ranges:
-                        g.launch(f"k_p8_5120_t{cnt}_me", ((inter + 31) // 32, n1c, 1), (128, 1, 1),
-                                 [self.b_p8_w[o1:], self.b_p8_s[o1:], self.b_p8_x[o1:], self.b_p8_y[o1:], self.b_p8_t[ot1:], dim, inter, inter])
-                for sl_e, s0, cnt in wm_big:
-                    gy = (cnt + 63) // 64
-                    g.launch("k_wmma_mxfp4_v2", ((inter + 127) // 128, gy, 1), (256, 1, 1), [ex_b + s0 * dim * 2, sl_e[0], sl_e[1], e1_b + s0 * inter * 4, cnt, inter, dim])
-                    g.launch("k_wmma_mxfp4_v2", ((inter + 127) // 128, gy, 1), (256, 1, 1), [ex_b + s0 * dim * 2, sl_e[2], sl_e[3], e3_b + s0 * inter * 4, cnt, inter, dim])
-                g.barrier()
-                g.launch("k_swiglu", ((n_all * inter + 255) // 256, 1, 1), (256, 1, 1), [self.b_eh1, self.b_eh3, self.b_eha, n_all * inter, lim_b, _fbits(1.0)]); g.barrier()
-                if has_wmma:
-                    g.launch("k_f32_to_bf16", ((n_all * inter + 511) // 512, 1, 1), (256, 1, 1), [self.b_eha, self.b_eha_bf, n_all * inter]); g.barrier()
-                if n1:
-                    g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1), [self.b_me_w2, self.b_me_s2, self.b_me_x2, self.b_me_y2, dim, inter])
-                if nw:
-                    g.launch("k_wmma_mxfp4_v3_me", ((dim + 63) // 64, 1, nw), (128, 1, 1), [self.b_wm_a2, self.b_wm_w2, self.b_wm_s2, self.b_wm_c2, self.b_wm_m2, dim, inter])
-                if off2:
-                    for cnt, _, _, _, o2, n2c, ot2 in p8_ranges:
-                        g.launch(f"k_p8_2304_t{cnt}_me", ((dim + 31) // 32, n2c, 1), (128, 1, 1),
-                                 [self.b_p8_w2[o2:], self.b_p8_s2[o2:], self.b_p8_x2[o2:], self.b_p8_y2[o2:], self.b_p8_t2[ot2:], inter, dim, dim])
-                for sl_e, s0, cnt in wm_big:
-                    gy = (cnt + 63) // 64
-                    g.launch("k_wmma_mxfp4_v2", ((dim + 127) // 128, gy, 1), (256, 1, 1), [eab_b + s0 * inter * 2, sl_e[4], sl_e[5], eo_b + s0 * dim * 4, cnt, dim, inter])
-                g.barrier()
-                g.launch("k_reduce_tok_w_f32", ((dim + 255) // 256, N, 1), (256, 1, 1), [self.b_sub, self.b_eo, self.b_tok_map, self.b_tok_w, self.b_tok_cnt, dim]); g.barrier()
+                    lt_list = lt.tolist()
+                    has_wmma = any(c >= 5 for c in counts.tolist())
+                    if has_wmma:
+                        self.b_gidx[:n_all] = lt
+                        g.launch("k_gather_rows_bf16", ((dim + 1023) // 1024, n_all, 1), (256, 1, 1), [self.b_xn, self.b_gidx, self.b_ex_bf, dim]); g.barrier()
 
-            if W > 1:
-                g.launch("k_f32_to_bf16", ((N * dim + 511) // 512, 1, 1), (256, 1, 1), [self.b_sub, self.b_tx_bf, N * dim])
-                g.finish()
-                m.link.exchange_raw(self._b_tx_mv[:nb_ar], self._b_rx_mv[:nb_ar])
+                    xn_b = self.b_xn.ctypes.data; ex_b = self.b_ex_bf.ctypes.data
+                    e1_b = self.b_eh1.ctypes.data; e3_b = self.b_eh3.ctypes.data
+                    ea_b = self.b_eha.ctypes.data; eab_b = self.b_eha_bf.ctypes.data; eo_b = self.b_eo.ctypes.data
+                    w_l=[]; s_l=[]; x_l=[]; y_l=[]; w2_l=[]; s2_l=[]; x2_l=[]; y2_l=[]
+                    wa_l=[]; ww_l=[]; ws_l=[]; wc_l=[]; wm_l=[]
+                    wa2_l=[]; ww2_l=[]; ws2_l=[]; wc2_l=[]; wm2_l=[]
+                    p8_by = {2: [], 3: [], 4: []}; wm_big = []
+                    exps_d = blk["experts"]
+                    for eid, s0, cnt in zip(uniq_e.tolist(), starts.tolist(), counts.tolist()):
+                        sl_e = exps_d[eid]
+                        if cnt == 1:
+                            w_l += [sl_e[6], sl_e[8]]; s_l += [sl_e[7], sl_e[9]]
+                            xt = xn_b + lt_list[s0] * dim * 4; x_l += [xt, xt]; y_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]
+                            w2_l.append(sl_e[10]); s2_l.append(sl_e[11]); x2_l.append(ea_b + s0 * inter * 4); y2_l.append(eo_b + s0 * dim * 4)
+                        elif cnt <= 4:
+                            p8_by[cnt].append((sl_e, s0, lt_list[s0:s0 + cnt]))
+                        elif cnt <= 64:
+                            xp = ex_b + s0 * dim * 2
+                            wa_l += [xp, xp]; ww_l += [sl_e[6], sl_e[8]]; ws_l += [sl_e[7], sl_e[9]]
+                            wc_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]; wm_l += [cnt, cnt]
+                            wa2_l.append(eab_b + s0 * inter * 2); ww2_l.append(sl_e[10]); ws2_l.append(sl_e[11])
+                            wc2_l.append(eo_b + s0 * dim * 4); wm2_l.append(cnt)
+                        else:
+                            wm_big.append((sl_e, s0, cnt))
+                    n1 = len(w2_l); nw = len(wa2_l)
+                    if n1:
+                        self.b_me_w[:2*n1]=w_l; self.b_me_s[:2*n1]=s_l; self.b_me_x[:2*n1]=x_l; self.b_me_y[:2*n1]=y_l
+                        self.b_me_w2[:n1]=w2_l; self.b_me_s2[:n1]=s2_l; self.b_me_x2[:n1]=x2_l; self.b_me_y2[:n1]=y2_l
+                        g.launch("k_mxfp4_w1w3_me", ((inter + 3) // 4, 2 * n1, 1), (128, 1, 1), [self.b_me_w, self.b_me_s, self.b_me_x, self.b_me_y, inter, dim])
+                    if nw:
+                        self.b_wm_a[:2*nw]=wa_l; self.b_wm_w[:2*nw]=ww_l; self.b_wm_s[:2*nw]=ws_l; self.b_wm_c[:2*nw]=wc_l; self.b_wm_m[:2*nw]=wm_l
+                        self.b_wm_a2[:nw]=wa2_l; self.b_wm_w2[:nw]=ww2_l; self.b_wm_s2[:nw]=ws2_l; self.b_wm_c2[:nw]=wc2_l; self.b_wm_m2[:nw]=wm2_l
+                        g.launch("k_wmma_mxfp4_v3_me", ((inter + 63) // 64, 1, 2 * nw), (128, 1, 1), [self.b_wm_a, self.b_wm_w, self.b_wm_s, self.b_wm_c, self.b_wm_m, inter, dim])
+                    p8_ranges = []; off1 = off1_t = off2 = off2_t = 0
+                    pw_l=[]; ps_l=[]; px_l=[]; py_l=[]; pt_l=[]; pw2_l=[]; ps2_l=[]; px2_l=[]; py2_l=[]; pt2_l=[]
+                    for cnt in (2, 3, 4):
+                        jlist = p8_by[cnt]
+                        if not jlist: continue
+                        nj = len(jlist); p8_ranges.append((cnt, off1, 2 * nj, off1_t, off2, nj, off2_t)); seq_c = list(range(cnt))
+                        for sl_e, s0, tc in jlist:
+                            pw_l += [sl_e[6], sl_e[8]]; ps_l += [sl_e[7], sl_e[9]]; px_l += [xn_b, xn_b]
+                            py_l += [e1_b + s0 * inter * 4, e3_b + s0 * inter * 4]; pt_l.extend(tc); pt_l.extend(tc)
+                            pw2_l.append(sl_e[10]); ps2_l.append(sl_e[11]); px2_l.append(ea_b + s0 * inter * 4); py2_l.append(eo_b + s0 * dim * 4); pt2_l.extend(seq_c)
+                        off1 += 2 * nj; off1_t += 2 * nj * cnt; off2 += nj; off2_t += nj * cnt
+                    if off1:
+                        self.b_p8_w[:off1]=pw_l; self.b_p8_s[:off1]=ps_l; self.b_p8_x[:off1]=px_l; self.b_p8_y[:off1]=py_l; self.b_p8_t[:off1_t]=pt_l
+                        self.b_p8_w2[:off2]=pw2_l; self.b_p8_s2[:off2]=ps2_l; self.b_p8_x2[:off2]=px2_l; self.b_p8_y2[:off2]=py2_l; self.b_p8_t2[:off2_t]=pt2_l
+                        for cnt, o1, n1c, ot1, _, _, _ in p8_ranges:
+                            g.launch(f"k_p8_5120_t{cnt}_me", ((inter + 31) // 32, n1c, 1), (128, 1, 1),
+                                     [self.b_p8_w[o1:], self.b_p8_s[o1:], self.b_p8_x[o1:], self.b_p8_y[o1:], self.b_p8_t[ot1:], dim, inter, inter])
+                    for sl_e, s0, cnt in wm_big:
+                        gy = (cnt + 63) // 64
+                        g.launch("k_wmma_mxfp4_v2", ((inter + 127) // 128, gy, 1), (256, 1, 1), [ex_b + s0 * dim * 2, sl_e[0], sl_e[1], e1_b + s0 * inter * 4, cnt, inter, dim])
+                        g.launch("k_wmma_mxfp4_v2", ((inter + 127) // 128, gy, 1), (256, 1, 1), [ex_b + s0 * dim * 2, sl_e[2], sl_e[3], e3_b + s0 * inter * 4, cnt, inter, dim])
+                    g.barrier()
+                    g.launch("k_swiglu", ((n_all * inter + 255) // 256, 1, 1), (256, 1, 1), [self.b_eh1, self.b_eh3, self.b_eha, n_all * inter, lim_b, _fbits(1.0)]); g.barrier()
+                    if has_wmma:
+                        g.launch("k_f32_to_bf16", ((n_all * inter + 511) // 512, 1, 1), (256, 1, 1), [self.b_eha, self.b_eha_bf, n_all * inter]); g.barrier()
+                    if n1:
+                        g.launch("k_mxfp4_w2_me", ((dim + 7) // 8, n1, 1), (128, 1, 1), [self.b_me_w2, self.b_me_s2, self.b_me_x2, self.b_me_y2, dim, inter])
+                    if nw:
+                        g.launch("k_wmma_mxfp4_v3_me", ((dim + 63) // 64, 1, nw), (128, 1, 1), [self.b_wm_a2, self.b_wm_w2, self.b_wm_s2, self.b_wm_c2, self.b_wm_m2, dim, inter])
+                    if off2:
+                        for cnt, _, _, _, o2, n2c, ot2 in p8_ranges:
+                            g.launch(f"k_p8_2304_t{cnt}_me", ((dim + 31) // 32, n2c, 1), (128, 1, 1),
+                                     [self.b_p8_w2[o2:], self.b_p8_s2[o2:], self.b_p8_x2[o2:], self.b_p8_y2[o2:], self.b_p8_t2[ot2:], inter, dim, dim])
+                    for sl_e, s0, cnt in wm_big:
+                        gy = (cnt + 63) // 64
+                        g.launch("k_wmma_mxfp4_v2", ((dim + 127) // 128, gy, 1), (256, 1, 1), [eab_b + s0 * inter * 2, sl_e[4], sl_e[5], eo_b + s0 * dim * 4, cnt, dim, inter])
+                    g.barrier()
+                    g.launch("k_reduce_tok_w_f32", ((dim + 255) // 256, N, 1), (256, 1, 1), [self.b_sub, self.b_eo, self.b_tok_map, self.b_tok_w, self.b_tok_cnt, dim]); g.barrier()
+
+                if W > 1:
+                    g.launch("k_f32_to_bf16", ((N * dim + 511) // 512, 1, 1), (256, 1, 1), [self.b_sub, self.b_tx_bf, N * dim])
+                    g.finish()
+                    m.link.exchange_raw(self._b_tx_mv[:nb_ar], self._b_rx_mv[:nb_ar])
             g.graph_launch(gr_post); g.barrier()
 
-        # 3. Collapse + norm -> per-slot confidence check -> 1-dispatch draft head -> batched Markov loop!
+        # 3. Collapse + norm -> per-slot confidence check -> position-major packed draft head (ONLY B_s * dk rows!) -> batched Markov loop!
+        if _sp: _th = time.perf_counter()
         g.graph_launch(gr_pre); g.finish()
 
         pmin_head = pcum if pcum > 0.0 else min(pmin, 0.25)
@@ -1312,7 +1439,29 @@ class DSparkDrafter:
             empty_d = [[] for _ in range(B_s)]
             return (empty_d, [[] for _ in range(B_s)]) if do_samp else empty_d
 
-        g.graph_launch(gr_head); g.barrier()
+        dk_use = min(BLK, max(1, int(draft_k)))
+        if B_s * dk_use > 64:
+            dk_use = max(1, 64 // B_s)
+        n_el = len(eligible)
+        n_hd = n_el * dk_use
+        hd_slot_ei = {b: ei for ei, b in enumerate(eligible)}
+        # Position-major packing: row = bi * n_el + ei so each Markov step's active rows are contiguous [bi*n_el : (bi+1)*n_el]!
+        for bi_p in range(dk_use):
+            base_p = bi_p * n_el
+            for ei, b in enumerate(eligible):
+                self.b_xn_hd[base_p + ei] = self.b_xn[b * BLK + bi_p]
+        if n_hd <= 20:
+            for c0_h in range(0, n_hd, 5):
+                g.launch("k_head_i4_t5", ((m.local_vocab + 15) // 16, 1, 1), (128, 1, 1),
+                         [self.head_i4, self.head_sc4, self.b_xn_hd[c0_h:], self.b_logits[c0_h:], m.local_vocab, dim])
+        else:
+            g.launch("k_f32_to_bf16", ((n_hd * dim + 511) // 512, 1, 1), (256, 1, 1), [self.b_xn_hd, self.b_xbf, n_hd * dim]); g.barrier()
+            g.launch("k_wmma_bf16_gemm", ((m.local_vocab + 127) // 128, 1, 1), (256, 1, 1),
+                     [self.b_xbf, m.head_w, self.b_logits, n_hd, m.local_vocab, dim])
+        g.barrier()
+        if _sp:
+            g.finish()
+            _tm = time.perf_counter(); _dt["head"] += _tm - _th
 
         drafts = [[] for _ in range(B_s)]
         q_dists = [[] for _ in range(B_s)] if do_samp else None
@@ -1320,11 +1469,13 @@ class DSparkDrafter:
         cum_p = [1.0] * B_s
         active = list(eligible)
         k_cap = self._ds_kcap
-        for bi in range(min(BLK, draft_k)):
+        has_mk_m = ("k_mk_i4_add_m" in g.kernels)
+        for bi in range(dk_use):
             next_active = []
             mk_rows = []
             r_idxs = []
             confs_bi = {}
+            base_bi = bi * n_el
             for b in active:
                 mk_e = mk0_all[b] if bi == 0 else (self.mk_embed_u16[prev_tok[b]].astype(np.uint32) << 16).view(np.float32)
                 conf = float(c0[b]) if bi == 0 else (1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, float(np.dot(self.conf_proj[:dim], self.b_x[b * BLK + bi]) + np.dot(self.conf_proj[dim:], mk_e)))))))
@@ -1338,18 +1489,22 @@ class DSparkDrafter:
                         if th > 0.0 and conf < th: continue
                 next_active.append(b)
                 mk_rows.append(mk_e)
-                r_idxs.append(b * BLK + bi)
+                r_idxs.append(base_bi + hd_slot_ei[b])
             if not next_active:
                 break
             na = len(next_active)
             self.b_mk_e[:na] = np.stack(mk_rows, axis=0)
             self.b_mk_ridx[:na] = r_idxs
-            g.launch("k_mk_i4_add_batch", ((m.local_vocab + 3) // 4, na, 1), (128, 1, 1),
-                     [self.mk_i4, self.mk_sc4, self.b_mk_e, self.b_logits, self.b_mk_ridx, m.local_vocab]); g.barrier()
+            if has_mk_m:
+                g.launch("k_mk_i4_add_m", ((m.local_vocab + 3) // 4, 1, 1), (128, 1, 1),
+                         [self.mk_i4, self.mk_sc4, self.b_mk_e, self.b_logits, self.b_mk_ridx, m.local_vocab, na]); g.barrier()
+            else:
+                g.launch("k_mk_i4_add_batch", ((m.local_vocab + 3) // 4, na, 1), (128, 1, 1),
+                         [self.mk_i4, self.mk_sc4, self.b_mk_e, self.b_logits, self.b_mk_ridx, m.local_vocab]); g.barrier()
             if not do_samp:
-                preds = m.greedy_tokens_batch(self.b_logits, N)
+                preds = m.greedy_tokens_batch(self.b_logits[base_bi:], n_el)
                 for b in next_active:
-                    nxt = preds[b * BLK + bi]
+                    nxt = preds[hd_slot_ei[b]]
                     drafts[b].append(nxt)
                     prev_tok[b] = nxt
                 active = next_active
@@ -1359,7 +1514,7 @@ class DSparkDrafter:
                 delta_q = 6.5 * max(1.0, max_t)
                 tx_all = np.empty((na, 2 * k_cap), dtype=np.float32)
                 for j_a, b in enumerate(next_active):
-                    m._gpu_pack_topk_row_f32(self.b_logits[b * BLK + bi], tx_all[j_a], k_cap=k_cap, delta=delta_q)
+                    m._gpu_pack_topk_row_f32(self.b_logits[base_bi + hd_slot_ei[b]], tx_all[j_a], k_cap=k_cap, delta=delta_q)
                 if W > 1:
                     rx_all = np.empty_like(tx_all)
                     m.link.exchange_raw(memoryview(tx_all).cast("B"), memoryview(rx_all).cast("B"))
@@ -1418,6 +1573,12 @@ class DSparkDrafter:
                 active = kept_active
                 if not active:
                     break
+        if _sp:
+            _dt["mk"] += time.perf_counter() - _tm
+            _tot = time.perf_counter() - _t0
+            print(f"DSB_SUB(B={B_s:2d}, dk={dk_use}, nhd={n_hd:2d}): " +
+                  " ".join(f"{k}={_dt[k]*1e3:.2f}" for k in ("prep", "attn", "ar1", "moe", "ar2", "head", "mk")) +
+                  f" | tot={_tot*1e3:.2f}ms", file=sys.stderr, flush=True)
         return (drafts, q_dists) if do_samp else drafts
 
 

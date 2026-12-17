@@ -85,6 +85,9 @@ def k_wmma_bf16_gemm():
     k.i("v_add_nc_u32", rb_off, wx_o, ra_off)
     k.i("v_add_nc_u32", ra_off, wy_o, ra_off)
 
+    mw = k.s()
+    k.i("s_lshl_b32", r_lo, wy, 5); k.i("s_add_u32", mw, m0, r_lo)  # m0 + wy * 32
+
     # 8 WMMA accumulators (2 in M x 4 in N = 64 VGPRs)
     C = [[k.v(8, align=4) for _ in range(4)] for _ in range(2)]
     for im in range(2):
@@ -119,6 +122,8 @@ def k_wmma_bf16_gemm():
         k.dstore(128, lds_w, gb1, lds_b + 64 * STRIDE)
 
     def compute_tile():
+        lc = k.label("wsk")
+        k.i("s_cmp_ge_u32", mw, A["M"]); k.br("scc1", lc)
         for koff in (0, 32):
             k.dload(128, fa0[0:4], ra_off, lds_a + koff)
             k.dload(128, fa0[4:8], ra_off, lds_a + 16 + koff)
@@ -143,6 +148,7 @@ def k_wmma_bf16_gemm():
             k.i("v_wmma_f32_16x16x16_bf16", C[0][3], fa0, fb3, C[0][3])
             k.i("v_wmma_f32_16x16x16_bf16", C[1][2], fa1, fb2, C[1][2])
             k.i("v_wmma_f32_16x16x16_bf16", C[1][3], fa1, fb3, C[1][3])
+        k.place(lc)
 
     # Prologue (guard K < 32 so iters never underflows to 0xFFFFFFFF)
     iters = k.s(); k.i("s_lshr_b32", iters, A["K"], 5)
@@ -166,8 +172,7 @@ def k_wmma_bf16_gemm():
     # Store 2x4 = 8 output 16x16 tiles (bounds checked against M and N!)
     half = k.v(); k.i("v_lshrrev_b32", half, 4, lane)
     n4 = k.s(); k.i("s_lshl_b32", n4, A["N"], 2)
-    mw, nw = k.s(), k.s()
-    k.i("s_lshl_b32", r_lo, wy, 5); k.i("s_add_u32", mw, m0, r_lo)  # wy * 32
+    nw = k.s()
     k.i("s_lshl_b32", r_lo, wx, 6); k.i("s_add_u32", nw, n0, r_lo)  # wx * 64
     c_off, row_v, col_v = k.v(), k.v(), k.v()
     k.i("v_lshlrev_b32", col_v, 2, l15)
@@ -176,6 +181,312 @@ def k_wmma_bf16_gemm():
         l_sm = k.label(f"sm_{im}")
         k.i("s_cmp_ge_u32", rm, A["M"]); k.br("scc1", l_sm)
         for in_ in range(4):
+            rn = k.s(); k.i("s_add_u32", rn, nw, in_ * 16)
+            l_sn = k.label(f"sn_{im}_{in_}")
+            k.i("s_cmp_ge_u32", rn, A["N"]); k.br("scc1", l_sn)
+            k.i("s_mul_i32", r_lo, rm, n4); k.i("s_mul_hi_u32", r_hi, rm, n4)
+            rn4 = k.s(); k.i("s_lshl_b32", rn4, rn, 2)
+            k.i("s_add_u32", r_lo, r_lo, rn4); k.i("s_addc_u32", r_hi, r_hi, 0)
+            cb = k.s(2); k.i("s_add_u32", cb[0], A["c"][0], r_lo); k.i("s_addc_u32", cb[1], A["c"][1], r_hi)
+            cv = C[im][in_]
+            col_g = k.v(); k.i("v_add_nc_u32", col_g, rn, l15)
+            row_g = k.v()
+            for j in range(8):
+                k.i("v_add_nc_u32", row_v, 2 * j, half)
+                k.i("v_add_nc_u32", row_g, rm, row_v)
+                l_eb = k.label(f"eb_{im}_{in_}_{j}")
+                k.i("v_cmp_lt_u32", "vcc_lo", row_g, A["M"]); k.i("s_and_saveexec_b32", "s0", "vcc_lo")
+                k.i("v_cmp_lt_u32", "vcc_lo", col_g, A["N"]); k.i("s_and_b32", "exec_lo", "exec_lo", "vcc_lo"); k.br("execz", l_eb)
+                k.i("v_mul_lo_u32", c_off, row_v, n4)
+                k.i("v_add_nc_u32", c_off, c_off, col_v)
+                k.gstore(32, c_off, cv[j], cb, 0)
+                k.place(l_eb); k.i("s_mov_b32", "exec_lo", -1)
+            k.free(col_g, row_g)
+            k.place(l_sn)
+        k.place(l_sm)
+    k.place(done)
+    k.end()
+
+
+def k_wmma_bf16_m64n16():
+    """C[M, N] (f32) = A[M, K] (bf16) @ B[N, K]^T (bf16) for small-N BF16 matrices (gate_w 384, comp 512, dspark gate 128)!
+    64x16x32 tile, 4 waves (128 threads, 4x1 wave grid -> 16x16 per wave, 6.25 KB LDS, ~42 VGPRs -> 24-32 WGs across 40 CUs!).
+    Grid = ((N + 15) // 16, (M + 63) // 64, 1), Block = (128, 1, 1). K multiple of 32."""
+    k = Kernel(
+        "k_wmma_bf16_m64n16",
+        [("a", "p"), ("b", "p"), ("c", "p"), ("M", "u"), ("N", "u"), ("K", "u")],
+        threads=128, wgid=2, doc="WMMA BF16 64x16x32 high-CU-occupancy GEMM for small-N (gfx1151)",
+    )
+    A = k.arg
+    STRIDE = 80
+    lds_a = k.lds(64 * STRIDE, 16)
+    lds_b = k.lds(16 * STRIDE, 16)
+
+    lane = k.v(); k.lane_ids(lane)
+    wid = k.s(); k.wave_id(wid)
+    wy = wid  # 0..3 -> rows 0, 16, 32, 48
+
+    done = k.label("m64n16_done")
+    m0, n0 = k.s(), k.s()
+    k.i("s_lshl_b32", m0, k.wgy, 6)  # wgy * 64
+    k.i("s_lshl_b32", n0, k.wgx, 4)  # wgx * 16
+    k.i("s_cmp_ge_u32", m0, A["M"]); k.br("scc1", done)
+    k.i("s_cmp_ge_u32", n0, A["N"]); k.br("scc1", done)
+    k2 = k.s(); k.i("s_lshl_b32", k2, A["K"], 1)
+
+    r32, c16 = k.v(), k.v()
+    k.i("v_lshrrev_b32", r32, 2, k.tid)   # 0..31
+    k.i("v_and_b32", c16, 3, k.tid)
+    k.i("v_lshlrev_b32", c16, 4, c16)     # 0, 16, 32, 48
+
+    mrem = k.s(); k.i("s_sub_u32", mrem, A["M"], m0); k.i("s_sub_u32", mrem, mrem, 1)
+    nrem = k.s(); k.i("s_sub_u32", nrem, A["N"], n0); k.i("s_sub_u32", nrem, nrem, 1)
+    rt = k.v()
+    ga_off0, ga_off1, gb_off0 = k.v(), k.v(), k.v()
+    k.i("v_min_u32", rt, r32, mrem); k.i("v_mul_lo_u32", ga_off0, rt, k2); k.i("v_add_nc_u32", ga_off0, ga_off0, c16)
+    k.i("v_add_nc_u32", rt, 32, r32); k.i("v_min_u32", rt, rt, mrem); k.i("v_mul_lo_u32", ga_off1, rt, k2); k.i("v_add_nc_u32", ga_off1, ga_off1, c16)
+    k.i("v_min_u32", rt, r32, nrem); k.i("v_mul_lo_u32", gb_off0, rt, k2); k.i("v_add_nc_u32", gb_off0, gb_off0, c16)
+    k.free(rt, mrem, nrem)
+
+    lds_w = k.v()
+    k.i("v_mul_lo_u32", lds_w, r32, STRIDE)
+    k.i("v_add_nc_u32", lds_w, lds_w, c16)
+
+    r_lo, r_hi = k.s(), k.s()
+    k.i("s_mul_i32", r_lo, m0, k2); k.i("s_mul_hi_u32", r_hi, m0, k2)
+    a0 = k.s(2); k.i("s_add_u32", a0[0], A["a"][0], r_lo); k.i("s_addc_u32", a0[1], A["a"][1], r_hi)
+    k.i("s_mul_i32", r_lo, n0, k2); k.i("s_mul_hi_u32", r_hi, n0, k2)
+    b0 = k.s(2); k.i("s_add_u32", b0[0], A["b"][0], r_lo); k.i("s_addc_u32", b0[1], A["b"][1], r_hi)
+
+    l15 = k.v(); k.i("v_and_b32", l15, 15, lane)
+    ra_off, rb_off = k.v(), k.v()
+    wy_o = k.s(); k.i("s_mul_i32", wy_o, wy, 16 * STRIDE)
+    k.i("v_mul_lo_u32", rb_off, l15, STRIDE)
+    k.i("v_add_nc_u32", ra_off, wy_o, rb_off)
+
+    rm = k.s(); k.i("s_lshl_b32", r_lo, wy, 4); k.i("s_add_u32", rm, m0, r_lo)
+
+    C = k.v(8, align=4)
+    for j in range(8): k.i("v_mov_b32", C[j], 0.0)
+    ga0, ga1, gb0 = k.v(4, align=4), k.v(4, align=4), k.v(4, align=4)
+    fa, fb = k.v(8, align=4), k.v(8, align=4)
+
+    def issue_gload():
+        k.gload(128, ga0, ga_off0, a0, 0)
+        k.gload(128, ga1, ga_off1, a0, 0)
+        lb = k.label("gb_sk")
+        k.i("v_cmp_lt_u32", "vcc_lo", r32, 16); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", lb)
+        k.gload(128, gb0, gb_off0, b0, 0)
+        k.place(lb, pending_ok=True); k.i("s_mov_b32", "exec_lo", -1)
+
+    def advance_ptrs():
+        k.add64(a0, a0, 64)
+        k.add64(b0, b0, 64)
+
+    def store_lds():
+        k.need(ga0, ga1, gb0)
+        k.dstore(128, lds_w, ga0, lds_a)
+        k.dstore(128, lds_w, ga1, lds_a + 32 * STRIDE)
+        lb = k.label("db_sk")
+        k.i("v_cmp_lt_u32", "vcc_lo", r32, 16); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", lb)
+        k.dstore(128, lds_w, gb0, lds_b)
+        k.place(lb, pending_ok=True); k.i("s_mov_b32", "exec_lo", -1)
+
+    def compute_tile():
+        lc = k.label("wsk")
+        k.i("s_cmp_ge_u32", rm, A["M"]); k.br("scc1", lc)
+        for koff in (0, 32):
+            k.dload(128, fa[0:4], ra_off, lds_a + koff)
+            k.dload(128, fa[4:8], ra_off, lds_a + 16 + koff)
+            k.dload(128, fb[0:4], rb_off, lds_b + koff)
+            k.dload(128, fb[4:8], rb_off, lds_b + 16 + koff)
+            k.need(fa, fb)
+            k.i("v_wmma_f32_16x16x16_bf16", C, fa, fb, C)
+        k.place(lc)
+
+    iters = k.s(); k.i("s_lshr_b32", iters, A["K"], 5)
+    l_nok = k.label("w_nok")
+    k.i("s_cmp_eq_u32", iters, 0); k.br("scc1", l_nok)
+    issue_gload(); advance_ptrs(); store_lds(); k.barrier()
+    k.i("s_sub_u32", iters, iters, 1)
+    l_tail = k.label("w_tail")
+    k.i("s_cmp_eq_u32", iters, 0); k.br("scc1", l_tail)
+    with k.loop(iters):
+        issue_gload(); advance_ptrs()
+        compute_tile()
+        k.barrier()
+        store_lds()
+        k.barrier()
+    k.place(l_tail)
+    compute_tile()
+    k.place(l_nok)
+
+    k.i("s_cmp_ge_u32", rm, A["M"]); k.br("scc1", done)
+    half = k.v(); k.i("v_lshrrev_b32", half, 4, lane)
+    n4 = k.s(); k.i("s_lshl_b32", n4, A["N"], 2)
+    k.i("s_mul_i32", r_lo, rm, n4); k.i("s_mul_hi_u32", r_hi, rm, n4)
+    rn4 = k.s(); k.i("s_lshl_b32", rn4, n0, 2)
+    k.i("s_add_u32", r_lo, r_lo, rn4); k.i("s_addc_u32", r_hi, r_hi, 0)
+    cb = k.s(2); k.i("s_add_u32", cb[0], A["c"][0], r_lo); k.i("s_addc_u32", cb[1], A["c"][1], r_hi)
+    col_v = k.v(); k.i("v_lshlrev_b32", col_v, 2, l15)
+    col_g = k.v(); k.i("v_add_nc_u32", col_g, n0, l15)
+    row_v, row_g, c_off = k.v(), k.v(), k.v()
+    for j in range(8):
+        k.i("v_add_nc_u32", row_v, 2 * j, half)
+        k.i("v_add_nc_u32", row_g, rm, row_v)
+        l_eb = k.label(f"eb_{j}")
+        k.i("v_cmp_lt_u32", "vcc_lo", row_g, A["M"]); k.i("s_and_saveexec_b32", "s0", "vcc_lo")
+        k.i("v_cmp_lt_u32", "vcc_lo", col_g, A["N"]); k.i("s_and_b32", "exec_lo", "exec_lo", "vcc_lo"); k.br("execz", l_eb)
+        k.i("v_mul_lo_u32", c_off, row_v, n4)
+        k.i("v_add_nc_u32", c_off, c_off, col_v)
+        k.gstore(32, c_off, C[j], cb, 0)
+        k.place(l_eb); k.i("s_mov_b32", "exec_lo", -1)
+    k.place(done)
+    k.end()
+
+
+def k_wmma_bf16_m64n64():
+    """C[M, N] (f32) = A[M, K] (bf16) @ B[N, K]^T (bf16) optimized for M <= 64 (lm_head 64512x5120!).
+    64x64x32 tile, 4 waves (128 threads, 2x2 wave grid: each wave owns 32x32 = 4 WMMAs -> <=96 VGPRs -> 12 waves/CU!).
+    ZERO wasted waves for M<=64 + wave-level early-skip for M<=32! 10.24 KB LDS!
+    Grid = ((N + 63) // 64, (M + 63) // 64, 1), Block = (128, 1, 1). K multiple of 32."""
+    k = Kernel(
+        "k_wmma_bf16_m64n64",
+        [("a", "p"), ("b", "p"), ("c", "p"), ("M", "u"), ("N", "u"), ("K", "u")],
+        threads=128, wgid=2, doc="WMMA BF16 64x64x32 <=96 VGPR high-occupancy GEMM for M<=64 (gfx1151)",
+    )
+    A = k.arg
+    STRIDE = 80
+    lds_a = k.lds(64 * STRIDE, 16)
+    lds_b = k.lds(64 * STRIDE, 16)
+
+    lane = k.v(); k.lane_ids(lane)
+    wid = k.s(); k.wave_id(wid)
+    wy, wx = k.s(), k.s()
+    k.i("s_lshr_b32", wy, wid, 1)
+    k.i("s_and_b32", wx, wid, 1)
+
+    done = k.label("m64n64_done")
+    m0, n0 = k.s(), k.s()
+    k.i("s_lshl_b32", m0, k.wgy, 6)  # wgy * 64
+    k.i("s_lshl_b32", n0, k.wgx, 6)  # wgx * 64
+    k.i("s_cmp_ge_u32", m0, A["M"]); k.br("scc1", done)
+    k.i("s_cmp_ge_u32", n0, A["N"]); k.br("scc1", done)
+    k2 = k.s(); k.i("s_lshl_b32", k2, A["K"], 1)
+
+    r32, c16 = k.v(), k.v()
+    k.i("v_lshrrev_b32", r32, 2, k.tid)   # 0..31
+    k.i("v_and_b32", c16, 3, k.tid)
+    k.i("v_lshlrev_b32", c16, 4, c16)     # 0, 16, 32, 48
+
+    mrem = k.s(); k.i("s_sub_u32", mrem, A["M"], m0); k.i("s_sub_u32", mrem, mrem, 1)
+    nrem = k.s(); k.i("s_sub_u32", nrem, A["N"], n0); k.i("s_sub_u32", nrem, nrem, 1)
+    rt = k.v()
+    ga_off0, ga_off1 = k.v(), k.v()
+    gb_off0, gb_off1 = k.v(), k.v()
+    k.i("v_min_u32", rt, r32, mrem); k.i("v_mul_lo_u32", ga_off0, rt, k2); k.i("v_add_nc_u32", ga_off0, ga_off0, c16)
+    k.i("v_add_nc_u32", rt, 32, r32); k.i("v_min_u32", rt, rt, mrem); k.i("v_mul_lo_u32", ga_off1, rt, k2); k.i("v_add_nc_u32", ga_off1, ga_off1, c16)
+    k.i("v_min_u32", rt, r32, nrem); k.i("v_mul_lo_u32", gb_off0, rt, k2); k.i("v_add_nc_u32", gb_off0, gb_off0, c16)
+    k.i("v_add_nc_u32", rt, 32, r32); k.i("v_min_u32", rt, rt, nrem); k.i("v_mul_lo_u32", gb_off1, rt, k2); k.i("v_add_nc_u32", gb_off1, gb_off1, c16)
+    k.free(rt, mrem, nrem)
+
+    lds_w = k.v()
+    k.i("v_mul_lo_u32", lds_w, r32, STRIDE)
+    k.i("v_add_nc_u32", lds_w, lds_w, c16)
+
+    r_lo, r_hi = k.s(), k.s()
+    k.i("s_mul_i32", r_lo, m0, k2); k.i("s_mul_hi_u32", r_hi, m0, k2)
+    a0 = k.s(2); k.i("s_add_u32", a0[0], A["a"][0], r_lo); k.i("s_addc_u32", a0[1], A["a"][1], r_hi)
+    k.i("s_mul_i32", r_lo, n0, k2); k.i("s_mul_hi_u32", r_hi, n0, k2)
+    b0 = k.s(2); k.i("s_add_u32", b0[0], A["b"][0], r_lo); k.i("s_addc_u32", b0[1], A["b"][1], r_hi)
+
+    l15 = k.v(); k.i("v_and_b32", l15, 15, lane)
+    ra_off, rb_off = k.v(), k.v()
+    wy_o, wx_o = k.s(), k.s()
+    k.i("s_mul_i32", wy_o, wy, 32 * STRIDE)
+    k.i("s_mul_i32", wx_o, wx, 32 * STRIDE)
+    k.i("v_mul_lo_u32", ra_off, l15, STRIDE)
+    k.i("v_add_nc_u32", rb_off, wx_o, ra_off)
+    k.i("v_add_nc_u32", ra_off, wy_o, ra_off)
+
+    mw, nw = k.s(), k.s()
+    k.i("s_lshl_b32", r_lo, wy, 5); k.i("s_add_u32", mw, m0, r_lo)  # m0 + wy * 32
+    k.i("s_lshl_b32", r_lo, wx, 5); k.i("s_add_u32", nw, n0, r_lo)  # n0 + wx * 32
+    mw16 = k.s(); k.i("s_add_u32", mw16, mw, 16)
+
+    C = [[k.v(8, align=4) for _ in range(2)] for _ in range(2)]
+    for im in range(2):
+        for in_ in range(2):
+            for j in range(8):
+                k.i("v_mov_b32", C[im][in_][j], 0.0)
+
+    ga0, ga1 = k.v(4, align=4), k.v(4, align=4)
+    gb0, gb1 = k.v(4, align=4), k.v(4, align=4)
+    fa0, fa1 = k.v(8, align=4), k.v(8, align=4)
+    fb0, fb1 = k.v(8, align=4), k.v(8, align=4)
+
+    def issue_gload():
+        k.gload(128, ga0, ga_off0, a0, 0)
+        k.gload(128, ga1, ga_off1, a0, 0)
+        k.gload(128, gb0, gb_off0, b0, 0)
+        k.gload(128, gb1, gb_off1, b0, 0)
+
+    def advance_ptrs():
+        k.add64(a0, a0, 64)
+        k.add64(b0, b0, 64)
+
+    def store_lds():
+        k.need(ga0, ga1, gb0, gb1)
+        k.dstore(128, lds_w, ga0, lds_a)
+        k.dstore(128, lds_w, ga1, lds_a + 32 * STRIDE)
+        k.dstore(128, lds_w, gb0, lds_b)
+        k.dstore(128, lds_w, gb1, lds_b + 32 * STRIDE)
+
+    def compute_tile():
+        lc = k.label("wsk")
+        k.i("s_cmp_ge_u32", mw, A["M"]); k.br("scc1", lc)
+        for koff in (0, 32):
+            k.dload(128, fa0[0:4], ra_off, lds_a + koff)
+            k.dload(128, fa0[4:8], ra_off, lds_a + 16 + koff)
+            k.dload(128, fa1[0:4], ra_off, lds_a + 16 * STRIDE + koff)
+            k.dload(128, fa1[4:8], ra_off, lds_a + 16 * STRIDE + 16 + koff)
+            k.dload(128, fb0[0:4], rb_off, lds_b + koff)
+            k.dload(128, fb0[4:8], rb_off, lds_b + 16 + koff)
+            k.dload(128, fb1[0:4], rb_off, lds_b + 16 * STRIDE + koff)
+            k.dload(128, fb1[4:8], rb_off, lds_b + 16 * STRIDE + 16 + koff)
+            k.need(fa0, fa1, fb0, fb1)
+            k.i("v_wmma_f32_16x16x16_bf16", C[0][0], fa0, fb0, C[0][0])
+            k.i("v_wmma_f32_16x16x16_bf16", C[0][1], fa0, fb1, C[0][1])
+            k.i("v_wmma_f32_16x16x16_bf16", C[1][0], fa1, fb0, C[1][0])
+            k.i("v_wmma_f32_16x16x16_bf16", C[1][1], fa1, fb1, C[1][1])
+        k.place(lc)
+
+    iters = k.s(); k.i("s_lshr_b32", iters, A["K"], 5)
+    l_nok = k.label("w_nok")
+    k.i("s_cmp_eq_u32", iters, 0); k.br("scc1", l_nok)
+    issue_gload(); advance_ptrs(); store_lds(); k.barrier()
+    k.i("s_sub_u32", iters, iters, 1)
+    l_tail = k.label("w_tail")
+    k.i("s_cmp_eq_u32", iters, 0); k.br("scc1", l_tail)
+    with k.loop(iters):
+        issue_gload(); advance_ptrs()
+        compute_tile()
+        k.barrier()
+        store_lds()
+        k.barrier()
+    k.place(l_tail)
+    compute_tile()
+    k.place(l_nok)
+
+    half = k.v(); k.i("v_lshrrev_b32", half, 4, lane)
+    n4 = k.s(); k.i("s_lshl_b32", n4, A["N"], 2)
+    c_off, row_v, col_v = k.v(), k.v(), k.v()
+    k.i("v_lshlrev_b32", col_v, 2, l15)
+    for im in range(2):
+        rm = mw if im == 0 else mw16
+        l_sm = k.label(f"sm_{im}")
+        k.i("s_cmp_ge_u32", rm, A["M"]); k.br("scc1", l_sm)
+        for in_ in range(2):
             rn = k.s(); k.i("s_add_u32", rn, nw, in_ * 16)
             l_sn = k.label(f"sn_{im}_{in_}")
             k.i("s_cmp_ge_u32", rn, A["N"]); k.br("scc1", l_sn)
@@ -2466,6 +2777,7 @@ def k_wmma_mqa_2kv_suite():
 
 def build_all():
     k_wmma_bf16_gemm()
+    k_wmma_bf16_m64n16()
     k_wmma_mxfp4_gemm_128()
     k_wmma_causal_win_attn()
     k_wmma_fp8_gemm()

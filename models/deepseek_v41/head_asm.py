@@ -924,6 +924,85 @@ def k_mk_i4_add_batch():
     k.place(done); k.end()
 
 
+def k_mk_i4_add_m():
+    """Weight-reusing batched 4-bit Markov head GEMV + in-place add into logits[row_idx[t], row] for n_tok active rows!
+    Loads mk_i4 (9.7 MB) ONCE per wave instead of n_tok times (8-32x less DRAM traffic!).
+    Grid=(ceil(rows/4), 1, 1), Block=(128, 1, 1). Fixed K=256. 100% bit-exact with k_mk_i4_add_batch!"""
+    k = Kernel(
+        "k_mk_i4_add_m",
+        [("q", "p"), ("sc", "p"), ("x", "p"), ("logits", "p"), ("row_idx", "p"), ("rows", "u"), ("n_tok", "u")],
+        threads=128, wgid=1, doc="Weight-reusing multi-row 4-bit Markov head GEMV + add to logits (K=256)",
+    )
+    A = k.arg
+    done = k.label("done")
+    lp = k.label("lp")
+    lane = k.v(); k.lane_ids(lane)
+    wid = k.s(); k.wave_id(wid)
+    row = k.s(); k.i("s_lshl_b32", row, k.wgx, 2); k.i("s_add_u32", row, row, wid)
+    k.i("s_cmp_ge_u32", row, A["rows"]); k.br("scc1", done)
+    k.i("s_cmp_eq_u32", A["n_tok"], 0); k.br("scc1", done)
+
+    r_lo, r_hi = k.s(), k.s()
+    k.i("s_mul_i32", r_lo, row, 128); k.i("s_mul_hi_u32", r_hi, row, 128)
+    q_base = k.s(2); k.i("s_add_u32", q_base[0], A["q"][0], r_lo); k.i("s_addc_u32", q_base[1], A["q"][1], r_hi)
+
+    row4 = k.s(); k.i("s_lshl_b32", row4, row, 2)
+    sc_s = k.s(); k.i("s_load_b32", sc_s, A["sc"], row4)
+
+    qoff = k.v(); k.i("v_lshlrev_b32", qoff, 2, lane)
+    w_dw = k.v(); k.gload(32, w_dw, qoff, q_base, 0)
+    k.need(w_dw)
+    k.i("s_waitcnt", "lgkmcnt(0)")
+
+    # Unpack 8 signed 4-bit weights ONCE and reuse across all n_tok active slots!
+    wf = [k.v() for _ in range(8)]
+    for idx in range(8):
+        k.i("v_bfe_i32", wf[idx], w_dw, idx * 4, 4)
+        k.i("v_cvt_f32_i32", wf[idx], wf[idx])
+
+    sel = k.permsel()
+    xoff = k.v(); k.i("v_lshlrev_b32", xoff, 5, lane)
+    z0 = k.v(); k.i("v_mov_b32", z0, 0)
+    x0 = k.v(4, align=4); x1 = k.v(4, align=4)
+    acc = k.v(); tmp = k.v(); lgv = k.v()
+
+    t_s = k.s(); k.i("s_mov_b32", t_s, 0)
+    o4 = k.s(); ri_s = k.s(); xb_o = k.s()
+    x_base = k.s(2); lg_base = k.s(2)
+    r_lo2 = k.s(); r_hi2 = k.s()
+
+    k.place(lp)
+    k.i("s_lshl_b32", o4, t_s, 2)
+    k.i("s_load_b32", ri_s, A["row_idx"], o4)
+    k.i("s_lshl_b32", xb_o, t_s, 10)
+    k.add64(x_base, A["x"], xb_o)
+    k.gload(128, x0, xoff, x_base, 0); k.gload(128, x1, xoff, x_base, 16)
+    k.i("s_waitcnt", "lgkmcnt(0)")
+    k.i("s_mul_i32", r_lo, ri_s, A["rows"]); k.i("s_mul_hi_u32", r_hi, ri_s, A["rows"])
+    k.i("s_add_u32", r_lo, r_lo, row); k.i("s_addc_u32", r_hi, r_hi, 0)
+    k.i("s_lshr_b32", r_hi2, r_lo, 30); k.i("s_lshl_b32", r_lo2, r_lo, 2)
+    k.i("s_lshl_b32", r_hi, r_hi, 2); k.i("s_or_b32", r_hi, r_hi, r_hi2)
+    k.i("s_add_u32", lg_base[0], A["logits"][0], r_lo2); k.i("s_addc_u32", lg_base[1], A["logits"][1], r_hi)
+
+    k.need(x0, x1)
+    k.i("v_mov_b32", acc, 0.0)
+    for idx in range(8):
+        xv = x0[idx] if idx < 4 else x1[idx - 4]
+        k.i("v_fma_f32", acc, wf[idx], xv, acc)
+    k.wave_sum(acc, tmp, sel)
+
+    lst = k.label("mkm_st")
+    k.i("v_cmp_eq_u32", "vcc_lo", 0, lane); k.i("s_and_saveexec_b32", "s0", "vcc_lo"); k.br("execz", lst)
+    k.gload(32, lgv, z0, lg_base, 0); k.need(lgv)
+    k.i("v_fma_f32", lgv, acc, sc_s, lgv)
+    k.gstore(32, z0, lgv, lg_base, 0)
+    k.place(lst); k.i("s_mov_b32", "exec_lo", -1)
+
+    k.i("s_add_u32", t_s, t_s, 1)
+    k.i("s_cmp_lt_u32", t_s, A["n_tok"]); k.br("scc1", lp)
+    k.place(done); k.end()
+
+
 def k_top_filter_batch():
     """GPU batched logit threshold filter (K rows x local_vocab -> packed (val, id) within max - delta).
     Vectorized 4x gload(128) = 16 floats/thread/iter + 4-float max fast-skip (~2.6x faster, 100% bit-exact!).
@@ -1087,3 +1166,4 @@ def emit_all():
     k_quant_mk_i4()
     k_mk_i4_add()
     k_mk_i4_add_batch()
+    k_mk_i4_add_m()

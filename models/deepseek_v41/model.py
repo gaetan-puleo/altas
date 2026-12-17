@@ -105,6 +105,7 @@ CMD_DSPARK_DRAFT_SAMP = 24
 CMD_READY = 25
 CMD_PREFILL_CONT = 26
 CMD_SRV_PREFILL_PACK = 27
+CMD_SRV_PREFILL_CED_PACK = 28
 DEFAULT_WEIGHTS = os.environ.get("DS41_MODEL", os.path.expanduser("~/models/DeepSeek-V4.1-Flash-1214"))
 BUILD_DIR = os.path.join(ROOT, "build", "models", "deepseek_v41")
 
@@ -441,7 +442,7 @@ class DeepSeekV41:
             rows = fut.result() if fut is not None else ew[hids]
             tx = memoryview(rows).cast("B")
             rx = self._eng_row_rx_buf(tx.nbytes)
-            self.link.exchange_bytes(tx, rx, tag=tag)
+            self.link.exchange_raw(tx, rx)
             return rows
         shape = tuple(hids.shape) + (ew.row_bytes,)
         nbytes = 1
@@ -449,7 +450,7 @@ class DeepSeekV41:
             nbytes *= int(s)
         tx = self._eng_row_zero_buf(nbytes)
         rx = self._eng_row_rx_buf(nbytes)
-        self.link.exchange_bytes(tx, rx, tag=tag)
+        self.link.exchange_raw(tx, rx)
         return np.frombuffer(rx, dtype=np.uint8).reshape(shape).copy()
 
     def _pread_tensor_into(self, name, dst_u8):
@@ -1376,6 +1377,8 @@ class DeepSeekV41:
             self._exp_preloaded.add(key)
             self._unhit_queue[key] = None
             self._exp_last[key] = 0
+            if self._evict_policy not in ("unhit_decay", "unhit", "unhit_lru"):
+                self._slot_ptrs[key[0], key[1]] = (sl[6], sl[7], sl[8], sl[9], sl[10], sl[11])
             if rank_i < int(n_pre * 0.40):
                 self._exp_freq[key] = 12
             elif rank_i < int(n_pre * 0.70):
@@ -1489,25 +1492,39 @@ class DeepSeekV41:
                     return sl
         window = max(1, self._evict_window)
         best_k = None
-        best_score = None
+        best_stale = 2
+        best_val = 0.0
         idx = 0
         cur_s = self._step_touched
         prev_s = self._prev_step_touched
-        for k, sl in self.exp_cache.items():
+        is_lru = policy in ("lru", "unhit_lru")
+        is_decay = policy in ("decay", "unhit_decay")
+        inv_tau = -1.0 / max(self._evict_tau, 1.0)
+        clk = self._evict_clock
+        exp_freq = self._exp_freq
+        exp_last = self._exp_last
+        m_exp = math.exp
+        for k in self.exp_cache:
             if pinned and k in pinned:
                 continue
-            if policy in ("lru", "unhit_lru"):
+            if is_lru:
                 best_k = k
                 break
-            f = self._exp_freq.get(k, 1)
             stale = 1 if (k in cur_s or k in prev_s) else 0
-            if policy in ("decay", "unhit_decay"):
-                age = max(0, self._evict_clock - self._exp_last.get(k, 0))
-                score = (stale, f * math.exp(-age / max(self._evict_tau, 1.0)), idx)
+            if stale > best_stale:
+                idx += 1
+                if idx >= window:
+                    break
+                continue
+            f = exp_freq.get(k, 1)
+            if is_decay:
+                age = clk - exp_last.get(k, 0)
+                val = f * m_exp(age * inv_tau) if age > 0 else float(f)
             else:
-                score = (stale, f, idx)
-            if best_score is None or score < best_score:
-                best_score = score
+                val = float(f)
+            if stale < best_stale or val < best_val:
+                best_stale = stale
+                best_val = val
                 best_k = k
             idx += 1
             if idx >= window:
@@ -1566,6 +1583,7 @@ class DeepSeekV41:
                     self._exp_last[key] = self._evict_clock
                     self._exp_preloaded.discard(key)
                     self._unhit_queue.pop(key, None)
+                    self._slot_ptrs[key[0], key[1]] = (sl[6], sl[7], sl[8], sl[9], sl[10], sl[11])
                 else:
                     self._free_exp_slots.append(sl)
                 if key in self._pf_lens_keys:
@@ -1602,6 +1620,25 @@ class DeepSeekV41:
                     self._pf_tmp_slots.append((*views, *(v.ctypes.data for v in views)))
         return self._pf_tmp_slots
 
+    def _touch_experts_hit(self, L, eids):
+        """Fast LRU/LFU bookkeeping for an all-hit layer, overlapped AFTER g._kick() starts GPU MoE!"""
+        clk = self._evict_clock
+        exp_last = self._exp_last
+        step_touched = self._step_touched
+        exp_freq = self._exp_freq
+        move_to_end = self.exp_cache.move_to_end
+        for eid in eids:
+            key = (L, eid)
+            clk += 1
+            exp_last[key] = clk
+            step_touched.add(key)
+            move_to_end(key)
+            f_old = exp_freq.get(key, 1)
+            if f_old < 64:
+                exp_freq[key] = f_old + 1
+        self._evict_clock = clk
+        self.exp_hits += len(eids)
+
     def _fetch_experts_begin(self, L, eids, is_prefill=False, counts=None, stream_max_cnt=0):
         """Split-phase fetch: resolves hits immediately and starts async NVMe reads for cold misses
         WITHOUT blocking, returning (slots, ready_flags, wait_state). When all eids are hits,
@@ -1613,7 +1650,7 @@ class DeepSeekV41:
         ready = [True] * len(eids)
         misses = []
         pending = []
-        pinned = {(L, eid) for eid in eids}
+        pinned = None
         pf_tmp = None
         pf_tmp_i = 0
         if self._trace_dir:
@@ -1622,9 +1659,12 @@ class DeepSeekV41:
             self._trace_write({"L": int(L), "pf": int(bool(is_prefill)), "e": ev})
         admit_set = set()
         budget = int(getattr(self, "_pf_admit_left", 0))
+        exp_cache = self.exp_cache
+        pf_futs = self._prefetch_futs
+        has_pf = bool(pf_futs)
         if is_prefill and budget > 0:
             cand = [i for i, eid in enumerate(eids)
-                    if (L, eid) not in self.exp_cache and (L, eid) not in self._prefetch_futs]
+                    if (L, eid) not in exp_cache and (L, eid) not in pf_futs]
             if counts is not None and len(counts) == len(eids):
                 cand.sort(key=lambda i: (-int(counts[i]), i))
             # Distribute prefill admission fairly across remaining layers so early layers never starve layers 11..39.
@@ -1633,74 +1673,107 @@ class DeepSeekV41:
             admit_idx = cand[:layer_budget]
             admit_set = {eids[i] for i in admit_idx}
             self._pf_admit_left = budget - len(admit_idx)
+        clk = self._evict_clock
+        exp_last = self._exp_last
+        step_touched = self._step_touched
+        exp_freq = self._exp_freq
+        pf_keys = self._pf_keys
+        has_pfk = bool(pf_keys)
+        pf_lens_keys = self._pf_lens_keys
+        has_pflk = bool(pf_lens_keys)
+        exp_preloaded = self._exp_preloaded
+        unhit_q = self._unhit_queue
+        has_unhit = bool(unhit_q)
+        slot_ptrs_L = self._slot_ptrs[L]
+        move_to_end = exp_cache.move_to_end
+        cache_get = exp_cache.get
+        n_hits_add = 0
         for i, eid in enumerate(eids):
             key = (L, eid)
-            self._evict_clock += 1
-            self._exp_last[key] = self._evict_clock
+            clk += 1
+            exp_last[key] = clk
             if not is_prefill:
-                self._step_touched.add(key)
-            pf = self._prefetch_futs.pop(key, None)
-            if pf is not None:
-                sl, fut = pf
-                out[i] = sl
-                if fut.done():
-                    fut.result()
-                    self.exp_cache[key] = sl
-                    self.exp_cache.move_to_end(key)
-                    self.exp_hits += 1
-                    if key in self._pf_lens_keys:
-                        self._pf_lens_keys.discard(key)
-                        self.pf_lens_used += 1
-                    self._exp_preloaded.discard(key)
-                    self._unhit_queue.pop(key, None)
-                    if key not in self._pf_keys and key not in self._pf_lens_keys:
-                        self._slot_ptrs[L, eid] = (sl[6], sl[7], sl[8], sl[9], sl[10], sl[11])
-                else:
-                    ready[i] = False
-                    pending.append((i, key, (sl, fut)))
-                continue
-            slot = self.exp_cache.get(key)
+                step_touched.add(key)
+            if has_pf:
+                pf = pf_futs.pop(key, None)
+                if pf is not None:
+                    sl, fut = pf
+                    out[i] = sl
+                    if fut.done():
+                        fut.result()
+                        exp_cache[key] = sl
+                        move_to_end(key)
+                        n_hits_add += 1
+                        if has_pflk and key in pf_lens_keys:
+                            pf_lens_keys.discard(key)
+                            self.pf_lens_used += 1
+                        if has_unhit:
+                            exp_preloaded.discard(key)
+                            unhit_q.pop(key, None)
+                        if not has_pflk or key not in pf_lens_keys:
+                            slot_ptrs_L[eid] = (sl[6], sl[7], sl[8], sl[9], sl[10], sl[11])
+                    else:
+                        ready[i] = False
+                        pending.append((i, key, (sl, fut)))
+                    continue
+            slot = cache_get(key)
             if slot is not None:
-                if key in self._pf_keys:
+                if has_pfk and key in pf_keys:
                     self._pf_hits += 1
-                if key in self._pf_lens_keys:
-                    self._pf_lens_keys.discard(key)
+                if has_pflk and key in pf_lens_keys:
+                    pf_lens_keys.discard(key)
                     self.pf_lens_used += 1
-                self._exp_preloaded.discard(key)
-                self._unhit_queue.pop(key, None)
+                if has_unhit:
+                    exp_preloaded.discard(key)
+                    if unhit_q.pop(key, None) is not None:
+                        slot_ptrs_L[eid] = (slot[6], slot[7], slot[8], slot[9], slot[10], slot[11])
                 if not is_prefill:
-                    self.exp_cache.move_to_end(key)
-                    self._exp_freq[key] = min(self._exp_freq.get(key, 1) + 1, 64)
-                    if key not in self._pf_keys:
-                        self._slot_ptrs[L, eid] = (slot[6], slot[7], slot[8], slot[9], slot[10], slot[11])
-                self.exp_hits += 1
+                    move_to_end(key)
+                    f_old = exp_freq.get(key, 1)
+                    if f_old < 64:
+                        exp_freq[key] = f_old + 1
+                n_hits_add += 1
                 out[i] = slot
             else:
                 self.exp_misses += 1
-                if is_prefill:
-                    self._pf_keys.add(key)
                 self._read_events += 1
                 if key in self._read_unique:
                     self._rereads += 1
-                    if key in self._pf_keys:
+                    if has_pfk and key in pf_keys:
                         self._pf_rereads += 1
                 else:
                     self._read_unique.add(key)
                 ready[i] = False
                 cnt = int(counts[i]) if (counts is not None and i < len(counts)) else 0
-                stream_cold = (is_prefill and eid not in admit_set and self._cache_is_full())
-                if (not stream_cold and not is_prefill and stream_max_cnt > 0
-                        and self._cache_is_full() and not self._unhit_queue
-                        and (cnt if cnt > 0 else 1) <= stream_max_cnt):
-                    # 2-hit ghost filter: 1st sighting streams via scratch (blocks 1-off noise thrashing),
-                    # 2nd sighting promotes into exp_cache (instant adaptation on domain shifts!).
-                    if key in self._cold_seen:
-                        self._cold_seen.pop(key, None)
-                    else:
-                        self._cold_seen[key] = None
-                        if len(self._cold_seen) > 4096:
-                            self._cold_seen.popitem(last=False)
-                        stream_cold = True
+                if is_prefill and stream_max_cnt > 0:
+                    # Packed multi-slot prefill: stream 1-off prompt noise via scratch, but admit shared
+                    # prompt experts (cnt > stream_max_cnt or 2nd chunk sighting) once so 35-chunk prefills
+                    # don't re-read the same prompt experts 35x — without advancing decode step clock or freq!
+                    stream_cold = False
+                    if self._cache_is_full() and not unhit_q and (cnt if cnt > 0 else 1) <= stream_max_cnt:
+                        if key in self._cold_seen:
+                            self._cold_seen.pop(key, None)
+                        else:
+                            self._cold_seen[key] = None
+                            if len(self._cold_seen) > 4096:
+                                self._cold_seen.popitem(last=False)
+                            stream_cold = True
+                else:
+                    stream_cold = (is_prefill and eid not in admit_set and self._cache_is_full())
+                    if is_prefill and not stream_cold:
+                        pf_keys.add(key); has_pfk = True
+                    if (not stream_cold and not is_prefill and stream_max_cnt > 0
+                            and self._cache_is_full() and not unhit_q
+                            and (cnt if cnt > 0 else 1) <= stream_max_cnt):
+                        # 2-hit ghost filter: 1st sighting streams via scratch (blocks 1-off noise thrashing),
+                        # 2nd sighting promotes into exp_cache (instant adaptation on domain shifts!).
+                        if key in self._cold_seen:
+                            self._cold_seen.pop(key, None)
+                        else:
+                            self._cold_seen[key] = None
+                            if len(self._cold_seen) > 4096:
+                                self._cold_seen.popitem(last=False)
+                            stream_cold = True
                 if stream_cold:
                     if pf_tmp is None:
                         pf_tmp = self._get_pf_tmp_slots(32)
@@ -1710,15 +1783,21 @@ class DeepSeekV41:
                         out[i] = slot
                         misses.append((eid, slot))
                         continue
+                if pinned is None:
+                    pinned = {(L, e) for e in eids}
+                self._evict_clock = clk
                 slot = self._acquire_expert_slot(pinned=pinned)
-                self.exp_cache[key] = slot
-                self._exp_freq[key] = min(64, 1 + cnt) if cnt > 0 else 1
+                has_unhit = bool(unhit_q)
+                exp_cache[key] = slot
+                exp_freq[key] = min(64, 1 + cnt) if cnt > 0 else 1
                 out[i] = slot
                 misses.append((eid, slot))
+        self._evict_clock = clk
+        self.exp_hits += n_hits_add
         if not misses and not pending:
             return out, ready, None
         miss_futs = [self.io_pool.submit(self._fill_expert_slot, L, eid, sl) for eid, sl in misses]
-        cached_misses = [(L, eid, sl) for eid, sl in misses if (L, eid) in self.exp_cache] if not is_prefill else []
+        cached_misses = [(L, eid, sl) for eid, sl in misses if (L, eid) in exp_cache]
         return out, ready, (miss_futs, pending, cached_misses)
 
     def _fetch_experts_wait(self, wait_state):
@@ -1731,7 +1810,7 @@ class DeepSeekV41:
         if miss_futs or pending:
             self.gpu._open = False
         for L_m, eid_m, sl_m in cached_misses:
-            if (L_m, eid_m) in self.exp_cache and (L_m, eid_m) not in self._pf_keys:
+            if (L_m, eid_m) in self.exp_cache:
                 self._slot_ptrs[L_m, eid_m] = (sl_m[6], sl_m[7], sl_m[8], sl_m[9], sl_m[10], sl_m[11])
         for _i, key, (sl, fut) in pending:
             fut.result()
@@ -2378,23 +2457,38 @@ class DeepSeekV41:
         return True
 
     def _ensure_prefill_runner(self, n_tokens):
-        """Size prefill scratch to the actual prompt bucket (multiple of 128, min 128) instead of
-        always allocating B=2048 (~2.6 GB GTT). Grows on demand and shrinks back to reclaim RAM."""
+        """Size prefill scratch to the actual prompt bucket (multiple of 128, min 128).
+        Keeps scratch up to B=2048 resident across requests (ATHENA_KEEP_PF_SCRATCH=1) to eliminate
+        ~600 ms/req KFD alloc+fault overhead, while shrinking oversized (>2048) buffers to prevent OOM."""
         want = max(128, ((int(n_tokens) + 127) // 128) * 128)
         cur = self._pf_runner
         if cur is not None:
-            if cur.batch_size >= want and not (cur.batch_size >= 512 and cur.batch_size > max(want * 2, 512)):
+            if cur.batch_size >= want and cur.batch_size <= 2304:
+                return cur
+            if cur.batch_size >= want and cur.batch_size <= max(want * 2, 2304):
                 return cur
             cur.close()
             self._pf_runner = None
-        ub = min(1024, want)
+        ub = min(1280, want)
         self._pf_runner = PrefillRunner(self, batch_size=want, ubatch_size=ub)
         return self._pf_runner
 
     def _release_prefill_scratch(self):
-        """Free PrefillRunner GPU buffers + prefill-only expert tmp slab once prefill/DSpark seed is done.
-        Dense SP-Encoder weights (m._sp_weights) stay cached on the model for fast subsequent long prompts."""
+        """Free PrefillRunner GPU buffers when oversized (>2304), low RAM, or ATHENA_KEEP_PF_SCRATCH=0.
+        Default keeps B<=2304 resident so repeated prefills pay 0 ms alloc/free overhead."""
         pf = self._pf_runner
+        keep = os.environ.get("ATHENA_KEEP_PF_SCRATCH", "1") != "0"
+        if pf is not None and keep and pf.batch_size <= 2304:
+            try:
+                avail_kb = 0
+                with open("/proc/meminfo") as fh:
+                    for ln in fh:
+                        if ln.startswith("MemAvailable:"):
+                            avail_kb = int(ln.split()[1]); break
+                if avail_kb >= 1536 * 1024:
+                    return
+            except Exception:
+                return
         self._pf_runner = None
         if pf is not None:
             try:
@@ -2415,12 +2509,23 @@ class DeepSeekV41:
                 pass
 
     def _seed_dspark_from_prefill(self):
-        """Feed captured layers 37..39 cone (<=128 tokens) from PrefillRunner into DSpark in chunks of 6 (~15 ms!)."""
+        """Feed captured layers 37..39 cone (<=128 tokens) from PrefillRunner into DSpark in 64-tok WMMA chunks (~3 ms!)."""
         if self.dspark is None or not self.dspark.loaded or self._pf_runner is None:
             return
         pf = self._pf_runner
         n = pf.cap_len
         pos0 = pf.cap_pos0
+        if n <= 0:
+            return
+        if hasattr(self.dspark, "feed_main_batch") and n >= 7:
+            class _NativeDsProxy:
+                __slots__ = ("ds_win_kv",)
+                def __init__(self, bks): self.ds_win_kv = [b["win_kv"] for b in bks]
+            px = _NativeDsProxy(self.dspark.blocks)
+            for off in range(0, n, 64):
+                k = min(64, n - off)
+                self.dspark.feed_main_batch([px], pf.cap_h, [(off, off + k)], [k], [pos0 + off])
+            return
         for off in range(0, n, 6):
             k = min(6, n - off)
             self.dspark.feed_main_k(pf.cap_h[0][off:], pf.cap_h[1][off:], pf.cap_h[2][off:], k, pos0 + off)
@@ -3414,6 +3519,7 @@ class DeepSeekV41:
                 elif op_c == 3: self._srv_snaps[arg] = sl.snapshot()
                 elif op_c == 4: sl.restore(self._srv_snaps[arg])
                 elif op_c == 5: self._srv_snaps.pop(arg, None)
+                elif op_c == 6: self._srv_snaps[arg] = sl.snapshot_active()
             elif op == CMD_DP_STEP:
                 from dp_batch import DPBatchRunner
                 if not hasattr(self, "_dp_runner") or self._dp_runner is None:
@@ -3487,6 +3593,21 @@ class DeepSeekV41:
                 slots = [self._srv_slots[sid] for sid in sids]
                 self._srv_batch.prefill_pack_medium(slots, seqs, pos0s, finals=finals,
                                                     any_sample=bool(any_s), use_ds=bool(use_ds), need_head=bool(need_head))
+            elif op == CMD_SRV_PREFILL_CED_PACK:
+                K, any_s, use_ds = struct.unpack_from("<BBB", payload, 0)
+                off = 3
+                sids = list(struct.unpack_from(f"<{K}B", payload, off)); off += K
+                lens = list(struct.unpack_from(f"<{K}H", payload, off)); off += 2 * K
+                tot = sum(lens)
+                flat = list(struct.unpack_from(f"<{tot}i", payload, off)) if tot else []
+                seqs = []; k = 0
+                for L_r in lens:
+                    seqs.append(flat[k:k + L_r]); k += L_r
+                slots = [self._srv_slots[sid] for sid in sids]
+                self._ensure_prefill_runner(tot)
+                self._pf_runner.run_packed(seqs, slots, self._srv_batch, ced=True,
+                                           use_ds=bool(use_ds), any_sample=bool(any_s))
+                self._release_prefill_scratch()
 
     # ---- single-projection micro-benchmark -----------------------------------------------
     def f8_kernel(self, k, ntok=1):
