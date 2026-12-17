@@ -820,12 +820,20 @@ class VerifyRunner:
             all_e = sorted(set(te_flat))
             who = self._assign_distinct_balanced(L, all_e)
             by_exp = {}
-            for ti in range(K):
-                base_i = ti * n_act
-                for ki in range(n_act):
-                    eid = te_flat[base_i + ki]
-                    if who[eid] == m.rank:
-                        by_exp.setdefault(eid, []).append((ti, tw_flat[base_i + ki]))
+            if m._fast_cold_skip and not is_prefill:
+                for ti in range(K):
+                    base_i = ti * n_act
+                    loc = [(te_flat[base_i + ki], tw_flat[base_i + ki])
+                           for ki in range(n_act) if who[te_flat[base_i + ki]] == m.rank]
+                    for eid, w in m._fast_filter_tok_experts(L, loc):
+                        by_exp.setdefault(eid, []).append((ti, w))
+            else:
+                for ti in range(K):
+                    base_i = ti * n_act
+                    for ki in range(n_act):
+                        eid = te_flat[base_i + ki]
+                        if who[eid] == m.rank:
+                            by_exp.setdefault(eid, []).append((ti, tw_flat[base_i + ki]))
 
             tok_slots = [[] for _ in range(K)]
             if by_exp:

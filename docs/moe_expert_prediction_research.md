@@ -260,6 +260,19 @@ Mesures live (`ATHENA_PRED_PROBE=1`, `temp=1.0`, `top_p=1.0`) sur les experts **
 | **Lectures NVMe cumulées** | 74,60 GB | **71,21 GB** | **−3,39 GB** |
 | **`MemAvailable` fin de run** | 5,6 / 7,0 Go | **5,3 / 5,7 Go** (0 croissance swap) | Stable |
 
+#### 3.5.5 Mode rapide opt-in (lossy, désactivé par défaut — flags explicites)
+Strictement derrière des variables d'environnement (toutes à `0` / `1.0` par défaut, zéro impact sur la voie exacte) :
+- `ATHENA_FAST_COLD_SKIP=1` (+ `ATHENA_FAST_COLD_MAX_W=2.0`, `ATHENA_FAST_COLD_MIN_HITS=0`, `ATHENA_FAST_COLD_RENORM=1`, `ATHENA_FAST_COLD_BG=1`) : saute les experts froids hors-RAM pendant le decode avec renormalisation locale des poids et préchauffage asynchrone en arrière-plan (`BG=1`).
+- `ATHENA_FAST_SPEC_BOOST` (défaut `1.0` = Leviathan exact) + `ATHENA_DSPARK_PCUM` (défaut `0.12`) : boost optionnel d'acceptation spéculative restreint aux tokens plausibles du modèle cible (`p_d >= 0.05` et `p_d >= 0.25 * p_max`).
+
+Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distinctes) :
+
+| Profil | Flags | Decode global | Tour 1 (froid) | Lectures NVMe (6 tours) | Qualité observée |
+|---|---|---:|---:|---:|---|
+| **Lossless exact (défaut)** | *(aucun)* | `20,78 tok/s` | `17,09 tok/s` | ~46 GB | 100 % bit-exact |
+| **Fast A (cold-skip + BG, DSpark exact)** | `ATHENA_FAST_COLD_SKIP=1 MIN_HITS=0 BG=1` | **`24,90 tok/s`** | **`26,27 tok/s` (+54 %)** | `47,7 GB` (0 stall decode) | Français technique propre (289 skips T1 → 108 T6, BG réchauffe le cache) |
+| **Fast B (0 read decode + boost 1.8)** | `... BG=0 SPEC_BOOST=1.8 PCUM=0.05` | **`28,57 tok/s`** (pics `31,99`) | **`30,09 tok/s` (+76 %)** | **`16,7 GB` (−64 %)** | Coquilles orthographiques observées sans le garde-fou `p_d >= 0.25*p_max` (garde-fou ajouté ensuite) |
+
 ---
 
 ## 4. Papiers DeepSeek-V4 / V4.1 / CED / Engram / DSpark

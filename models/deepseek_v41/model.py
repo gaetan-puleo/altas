@@ -776,6 +776,16 @@ class DeepSeekV41:
         self._unhit_queue = collections.OrderedDict()
         self._step_touched = set()
         self._prev_step_touched = set()
+        # Opt-in fast (lossy) mode flags — ALL strictly OFF by default (default path is 100% bit-exact!).
+        self._fast_cold_skip = os.environ.get("ATHENA_FAST_COLD_SKIP", "0") not in ("", "0")
+        self._fast_cold_max_w = float(os.environ.get("ATHENA_FAST_COLD_MAX_W", "2.0"))
+        self._fast_cold_min_hits = int(os.environ.get("ATHENA_FAST_COLD_MIN_HITS", "1"))
+        self._fast_cold_renorm = os.environ.get("ATHENA_FAST_COLD_RENORM", "1") not in ("", "0")
+        self._fast_cold_bg = os.environ.get("ATHENA_FAST_COLD_BG", "1") not in ("", "0")
+        self._fast_cold_bg_inflight = int(os.environ.get("ATHENA_FAST_COLD_BG_INFLIGHT", "2"))
+        self._fast_spec_boost = float(os.environ.get("ATHENA_FAST_SPEC_BOOST", "1.0"))
+        self.fast_cold_skipped = 0
+        self.fast_cold_bg_submits = 0
         self._trace_dir = os.environ.get("ATHENA_TRACE_DIR", "")
         self._trace_fh = None
         asym, asym_name = load_owners_asym(self.path, hp["n_layers"], hp["n_routed"])
@@ -1376,6 +1386,70 @@ class DeepSeekV41:
         if self._trace_dir:
             self._trace_write({"preload": [[int(L), int(e)] for L, e in my_keys], "max": int(self.max_cached_experts)})
         print(f"[rank {self.rank}] preloaded {len(my_keys)} hot experts ({gb:.1f} GiB at {gb/dt:.2f} GB/s)", file=sys.stderr, flush=True)
+
+    def _fast_bg_warm_cold(self, L, eid):
+        """Non-blocking background NVMe warmup for a skipped cold expert (opt-in fast mode only)."""
+        if not self._fast_cold_bg:
+            return
+        self._reap_prefetches()
+        key = (L, eid)
+        if key in self.exp_cache or key in self._prefetch_futs:
+            return
+        if len(self._prefetch_futs) >= self._fast_cold_bg_inflight:
+            return
+        sl = self._acquire_expert_slot()
+        fut = self.io_pool.submit(self._fill_expert_slot, L, eid, sl)
+        self._prefetch_futs[key] = (sl, fut)
+        self.fast_cold_bg_submits += 1
+
+    def _fast_filter_tok_experts(self, L, tok_items):
+        """Opt-in fast (lossy) mode: skip cold SSD experts for one token's local routed list [(eid, w), ...],
+        locally renormalize kept weights to preserve layer FFN scale, and optionally warm skipped experts
+        asynchronously in the background. Never called when ATHENA_FAST_COLD_SKIP=0 (default)."""
+        if not tok_items:
+            return tok_items
+        cache = self.exp_cache
+        pfuts = self._prefetch_futs
+        max_w = self._fast_cold_max_w
+        min_h = self._fast_cold_min_hits
+        kept = []
+        cold_cand = []
+        orig_sum = 0.0
+        for eid, w in tok_items:
+            orig_sum += w
+            key = (L, eid)
+            pf = pfuts.get(key)
+            if key in cache or (pf is not None and pf[1].done()):
+                kept.append((eid, w))
+            else:
+                cold_cand.append((eid, w))
+        if not cold_cand:
+            return tok_items
+        # Keep any cold expert exceeding max_w, and ensure at least min_h local experts if requested
+        skipped = []
+        must_keep = []
+        for eid, w in cold_cand:
+            if w > max_w:
+                must_keep.append((eid, w))
+            else:
+                skipped.append((eid, w))
+        if len(kept) + len(must_keep) < min_h and skipped:
+            skipped.sort(key=lambda x: -x[1])
+            need = min(min_h - (len(kept) + len(must_keep)), len(skipped))
+            must_keep.extend(skipped[:need])
+            skipped = skipped[need:]
+        if not skipped:
+            return tok_items
+        final = kept + must_keep
+        self.fast_cold_skipped += len(skipped)
+        for eid, _w in skipped:
+            self._fast_bg_warm_cold(L, eid)
+        if self._fast_cold_renorm and final:
+            kept_sum = sum(w for _, w in final)
+            if kept_sum > 1e-9:
+                sc = min(2.5, orig_sum / kept_sum)
+                final = [(eid, w * sc) for eid, w in final]
+        return final
 
     def _begin_decode_step_cache(self):
         """Rotate Least-Stale current/previous step sets so experts used in the active or just-finished
@@ -2088,6 +2162,10 @@ class DeepSeekV41:
 
             my_eids = [e for e, r in zip(eids_list, who) if r == self.rank]
             my_ws = [w for w, r in zip(weights_list, who) if r == self.rank]
+            if self._fast_cold_skip and my_eids:
+                filt = self._fast_filter_tok_experts(L, list(zip(my_eids, my_ws)))
+                my_eids = [e for e, _ in filt]
+                my_ws = [w for _, w in filt]
 
             # Batched parallel launch of ALL local MXFP4 experts
             ne = len(my_eids)
@@ -2524,7 +2602,10 @@ class DeepSeekV41:
                 q_gids, q_p = q_dists[i]
                 q_map = dict(zip(q_gids.tolist(), q_p.tolist()))
                 q_d = q_map.get(d_tok, 0.0)
-                alpha = 1.0 if q_d <= 0.0 else min(1.0, p_d / q_d)
+                if self._fast_spec_boost > 1.0 and p_d >= 0.05 and p_d >= 0.25 * float(p[0]):
+                    alpha = 1.0 if q_d <= 0.0 else min(1.0, (p_d / q_d) * self._fast_spec_boost)
+                else:
+                    alpha = 1.0 if q_d <= 0.0 else min(1.0, p_d / q_d)
                 if r.random() < alpha:
                     acc += 1
                     if presence_penalty != 0.0 and (seen_tokens is None or d_tok not in seen_tokens):

@@ -148,6 +148,8 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
                             "pf_lens_submits": getattr(model, "pf_lens_submits", 0),
                             "pf_lens_used": getattr(model, "pf_lens_used", 0),
                             "pf_lens_reaped": getattr(model, "pf_lens_reaped", 0),
+                            "fast_cold_skipped": getattr(model, "fast_cold_skipped", 0),
+                            "fast_cold_bg_submits": getattr(model, "fast_cold_bg_submits", 0),
                         },
                         "spec": spec,
                     })
