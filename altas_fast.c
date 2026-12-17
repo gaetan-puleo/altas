@@ -1,10 +1,10 @@
 /*
- * athena_fast.c — Zero-overhead C fastpaths for Athena on Strix Halo (gfx1151):
+ * altas_fast.c — Zero-overhead C fastpaths for Altas on Strix Halo (gfx1151):
  *   1. c_exchange_raw      : GIL-free, zero-exception, interleaved 1- or 2-rail full-duplex send/recv.
  *   2. c_verify_moe_fast   : Full warm-hit MoE balanced assignment + pointer packing + direct KFD PM4 ring emission
  *                            (replaces ~300 Python g.launch() + 400 struct.pack_into() calls/step -> < 0.2 ms total!).
  *
- * Build: gcc -O3 -march=native -shared -fPIC athena_fast.c -o build/libathena_fast.so
+ * Build: gcc -O3 -march=native -shared -fPIC -pthread altas_fast.c -o build/libaltas_fast.so -lm
  */
 #define _GNU_SOURCE
 #include <errno.h>

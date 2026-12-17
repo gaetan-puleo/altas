@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Two-machine /dev/kfd + dual-cable Thunderbolt test for athena_dist.py."""
+"""Two-machine /dev/kfd + dual-cable Thunderbolt test for altas_dist.py."""
 import argparse, os, sys, time
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, ROOT)
-from athena_kfd import Gpu, MEM_VRAM
-from athena_dist import (Link, PeerProcess, detect_second_cable, CMD_PING, CMD_QUIT,
+from altas_kfd import Gpu, MEM_VRAM
+from altas_dist import (Link, PeerProcess, detect_second_cable, CMD_PING, CMD_QUIT,
                          DEFAULT_PORT, DEFAULT_PEER, DEFAULT_TRANSPORT)
 
 

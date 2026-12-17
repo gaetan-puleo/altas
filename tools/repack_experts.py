@@ -13,7 +13,7 @@ Outputs under <weights>/repack_v2/ (or --out-dir):
 
 Weights are moved byte-for-byte; scales use the lossless adaptive bit-pack codec in
 repack_codec.py (typically 1-bit + rare escapes, ~5.1% smaller total expert store).
-Ownership is computed from --owners-map (default ds41-pop.f32, independent of ATHENA_POP).
+Ownership is computed from --owners-map (default ds41-pop.f32, independent of ALTAS_POP).
 Records are written in descending normalized-popularity order for sequential boot preload.
 """
 import argparse, ctypes, errno, json, mmap, os, struct, sys, time
@@ -52,12 +52,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", required=True)
     ap.add_argument("--rank", type=int, choices=(0, 1), required=True)
-    ap.add_argument("--owners-map", default=os.environ.get("ATHENA_OWNERS_MAP", "ds41-pop.f32"))
+    ap.add_argument("--owners-map", default=os.environ.get("ALTAS_OWNERS_MAP", "ds41-pop.f32"))
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--limit", type=int, default=0, help="debug: only first N owned experts")
     ap.add_argument("--atomic", action="store_true", help="write .tmp and atomic replace (keeps previous store on failure)")
     a = ap.parse_args()
-    os.environ["ATHENA_OWNERS_MAP"] = a.owners_map
+    os.environ["ALTAS_OWNERS_MAP"] = a.owners_map
 
     cfg = json.load(open(os.path.join(a.weights, "config.json")))
     t = cfg.get("text_config", cfg)

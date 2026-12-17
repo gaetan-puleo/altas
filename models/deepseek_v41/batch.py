@@ -1,15 +1,15 @@
 """Multi-conversation Continuous Batching (B=2..6) & Radix KV Slot Pool for DeepSeek-V4.1-Flash.
 
-Implements the model-agnostic `athena_serve` adapter contract for DeepSeek-V4.1-Flash:
+Implements the model-agnostic `altas_serve` adapter contract for DeepSeek-V4.1-Flash:
   - DS41KVSlot        : isolated per-conversation GPU KV state (~32 MB/slot for max_seq=8192)
   - BatchDecodeRunner : true iteration-level continuous batching for B=2..6 independent conversations
                         in ONE shared-weight PM4-Graph pass (using k_rope_multi, k_copy_slot_multi,
                         k_sparse_attn_2kv_multi, k_head_i6_s1_t{B}, k_argmax_batch)!
-  - DS41ServeAdapter  : plugs into athena_serve.ContinuousScheduler + RadixPrefixCache (B=1 -> DSpark, B>=2 -> BatchDecodeRunner).
+  - DS41ServeAdapter  : plugs into altas_serve.ContinuousScheduler + RadixPrefixCache (B=1 -> DSpark, B>=2 -> BatchDecodeRunner).
 """
 import copy, ctypes, os, struct, sys, time
 import numpy as np
-from athena_kfd import MEM_CACHED
+from altas_kfd import MEM_CACHED
 from engram import EngramHasher
 from chat import format_chat, parse_assistant_output, StreamSplitter
 from ssd_opt import (SlotLookup, DraftGate,
@@ -887,7 +887,7 @@ class BatchDecodeRunner:
         shared_cand = [None] * N
         nb_ar = N * dim * 2
         rt_fmt_e = f"<{N * n_act}i"; rt_fmt_w = f"<{N * n_act}f"; rt_nb = N * n_act * 4
-        _md_prof = (os.environ.get("ATHENA_MD_PROF") == "1") and (m.rank == 0)
+        _md_prof = (os.environ.get("ALTAS_MD_PROF") == "1") and (m.rank == 0)
         _mp = {"eng": 0.0, "attn_cpu": 0.0, "comp": 0.0, "gpu_ar1": 0.0, "net_ar1": 0.0,
                "ffn_sh": 0.0, "moe_pack": 0.0, "nvme_wait": 0.0, "gpu_ar2": 0.0, "net_ar2": 0.0,
                "head": 0.0, "hits": 0, "misses": 0} if _md_prof else None
@@ -1372,7 +1372,7 @@ class BatchDecodeRunner:
                     if not fast_hit:
                         ue_list = self._c_md_ue[:n_uniq].tolist()
                         cnt_list = self._c_md_ct[:n_uniq].tolist()
-                        _thr_env = os.environ.get("ATHENA_BATCH_STREAM_THR")
+                        _thr_env = os.environ.get("ALTAS_BATCH_STREAM_THR")
                         if _thr_env is not None and _thr_env != "":
                             s_thr = int(_thr_env)
                         else:
@@ -1621,7 +1621,7 @@ class BatchDecodeRunner:
         dk = min(draft_k, max(1, (192 // B) - 1))
         pcum_b = 0.14 if do_samp else (0.18 if B <= 4 else (0.20 if B <= 16 else 0.22))
 
-        _dsb_prof = (os.environ.get("ATHENA_DSB_PROF") == "1") and (m.rank == 0)
+        _dsb_prof = (os.environ.get("ALTAS_DSB_PROF") == "1") and (m.rank == 0)
         if _dsb_prof: _td0 = time.perf_counter()
         if do_samp:
             all_drafts, all_q = ds.draft_batch(slots, last_tokens, draft_k=dk, pcum=pcum_b,
@@ -2859,7 +2859,7 @@ def continue_native_prefill(m, batch_runner, token_ids, feed_from=0, feed_ds=Fal
 
 
 class DS41ServeAdapter:
-    """Connects DeepSeekV41 to the model-agnostic athena_serve.ContinuousScheduler."""
+    """Connects DeepSeekV41 to the model-agnostic altas_serve.ContinuousScheduler."""
 
     def __init__(self, model, max_batch=64, dspark=False):
         from verify import VerifyRunner
@@ -3004,13 +3004,13 @@ class DS41ServeAdapter:
         turn_snap = None
         snap_target = n_ids - 1
 
-        _pfs = (os.environ.get("ATHENA_PF_SUBPROF") == "1")
+        _pfs = (os.environ.get("ALTAS_PF_SUBPROF") == "1")
         _tp0 = time.perf_counter()
         if cached_len == 0 and len(rem) >= 64:
             pf_ids = token_ids[:-1]
             # Bound PrefillRunner to <= 2048 tokens so --cache-gb 102 NEVER OOMs on long contexts;
             # any tail > 2048 streams seamlessly via continue_native_prefill!
-            pf_cap = min(len(pf_ids), int(os.environ.get("ATHENA_PF_MAX_CHUNK", "2048")))
+            pf_cap = min(len(pf_ids), int(os.environ.get("ALTAS_PF_MAX_CHUNK", "2048")))
             pf_head = pf_ids[:pf_cap]
             pf_tail = pf_ids[pf_cap:]
             if m.world > 1:
@@ -3028,7 +3028,7 @@ class DS41ServeAdapter:
             if pf_tail:
                 cur = len(pf_head)
                 cone0 = max(0, n_ids - 128)
-                cont_max = min(64, max(7, int(os.environ.get("ATHENA_PREFILL_CONT_MAX", "64"))))
+                cont_max = min(64, max(7, int(os.environ.get("ALTAS_PREFILL_CONT_MAX", "64"))))
                 while cur < snap_target:
                     n_cont = min(cont_max, snap_target - cur)
                     seq = token_ids[cur:cur + n_cont]
@@ -3048,7 +3048,7 @@ class DS41ServeAdapter:
         else:
             cur = cached_len
             cone0 = max(0, n_ids - 128)
-            cont_max = min(64, max(0, int(os.environ.get("ATHENA_PREFILL_CONT_MAX", "64"))))
+            cont_max = min(64, max(0, int(os.environ.get("ALTAS_PREFILL_CONT_MAX", "64"))))
             while cur < snap_target:
                 remain = snap_target - cur
                 if cont_max >= 7 and remain >= 7:
@@ -3246,7 +3246,7 @@ class DS41ServeAdapter:
                         confs = sl._gate.p[src][:len(pl)]
             if not take_lk:
                 src = "ds"
-                pcum_cfg = float(os.environ.get("ATHENA_DSPARK_PCUM", "0.12"))
+                pcum_cfg = float(os.environ.get("ALTAS_DSPARK_PCUM", "0.12"))
                 val_u = struct.unpack("<I", struct.pack("<f", -pcum_cfg))[0]
                 pcum_f32 = -struct.unpack("<f", struct.pack("<I", val_u))[0]
                 rem_cap = max(0, req.max_tokens - len(req.gen_ids) - 1)
@@ -3324,7 +3324,7 @@ class DS41ServeAdapter:
         sl._gate.update(src, len(drafts), acc + 1)
         if not take_lk:
             pilot.observe_verify(K, ver_ms, confs, acc, had_miss=(m.exp_misses > _m0))
-            if os.environ.get("ATHENA_DS_DIAG") == "1":
+            if os.environ.get("ALTAS_DS_DIAG") == "1":
                 diag_items = []
                 for bi in range(len(drafts)):
                     qt = -1.0; qm = -1.0
@@ -3343,7 +3343,7 @@ class DS41ServeAdapter:
             if tk in self.stop_token_ids:
                 cut_n = ei + 1; break
         em_kv = em[:cut_n]
-        _ds_prof = os.environ.get("ATHENA_DS_PROF") == "1"
+        _ds_prof = os.environ.get("ALTAS_DS_PROF") == "1"
         if _ds_prof: _tf0 = time.perf_counter()
         if m.world > 1: m.link.send_cmd(CMD_DSPARK_FEED_K, "<ii", len(em_kv), pos0)
         m.dspark.feed_main_k(vf.cap_h[0], vf.cap_h[1], vf.cap_h[2], len(em_kv), pos0, sync=False)
@@ -3362,8 +3362,8 @@ class DS41ServeAdapter:
         if K < 8:
             st[K][0] += 1
             st[K][1] += len(em_kv)
-        if os.environ.get("ATHENA_PROFILE") == "1":
-            pf = os.environ.get("ATHENA_PROFILE_FILE")
+        if os.environ.get("ALTAS_PROFILE") == "1":
+            pf = os.environ.get("ALTAS_PROFILE_FILE")
             if pf:
                 with open(f"{pf}.step", "a") as fh:
                     fh.write(f"K={K} acc={acc} ver={ver_ms:.1f} samp={samp_ms:.2f} draft={pilot.t_draft:.2f} gpu_tk={getattr(m,'_topk_gpu_cnt',0)} fb_tk={getattr(m,'_topk_fb_cnt',0)}\n")

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Split a unified model.athena container into common.athena + per-rank expert stores.
+"""Split a unified model.altas container into common.altas + per-rank expert stores.
 
 Output layout (same directory, symlinkable from a runtime dir):
-  common.athena          dense/BF16/MTP tensors + Engram weight tensors + packed Engram scales
+  common.altas          dense/BF16/MTP tensors + Engram weight tensors + packed Engram scales
                          (header JSON has experts.mode = "split" + rank_file_pattern)
   experts_rank0.bin      rank 0 routed-expert records (4 KiB-aligned weights+compressed scales)
   experts_rank1.bin      rank 1 routed-expert records (same layout)
   experts_rank{r}.bin header: 8-byte reserve length + JSON manifest
-      {"format":"athena-experts","version":1,"rank":r,"layout":"weights_first_compressed_scales",
+      {"format":"altas-experts","version":1,"rank":r,"layout":"weights_first_compressed_scales",
        "weights_bytes":..., "slot_bytes":..., "record_align":4096, "owners_map":...,
        "entries":[[L,eid,off,scale_len],...]}
 
-The source model.athena is only READ. Use --ranks 0 or --ranks 1 on each node to produce only
+The source model.altas is only READ. Use --ranks 0 or --ranks 1 on each node to produce only
 that node's expert shard (e.g. leader: common + experts_rank0.bin, peer: common +
 experts_rank1.bin). Both nodes can then hold ~362 / ~346 GB instead of 490 GB.
 """
@@ -112,7 +112,7 @@ def _scale_parts(meta):
 
 
 def _copy_support_files(weights_dir, runtime_dir, extra_exclude=()):
-    skip_exact = {"model.athena", "common.athena", "model.safetensors.index.json",
+    skip_exact = {"model.altas", "common.altas", "model.athena", "common.athena", "model.safetensors.index.json",
                   "repack", "repack_v2"}
     skip_prefixes = ("slim-", "engram_scales", "experts_rank") + tuple(extra_exclude)
     for name in os.listdir(weights_dir):
@@ -131,15 +131,15 @@ def _copy_support_files(weights_dir, runtime_dir, extra_exclude=()):
 
 
 def split_container(container, out_dir, ranks, rank_pattern="experts_rank{rank}.bin",
-                    common_name="common.athena", runtime_dir="", weights_dir="", verbose=True,
+                    common_name="common.altas", runtime_dir="", weights_dir="", verbose=True,
                     skip_common=False):
     container = os.path.abspath(container)
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     t_start = time.time()
     hdr, _ = read_header(container)
-    if hdr.get("format") != "athena-pack" or int(hdr.get("version", 0)) != 1:
-        raise SystemExit(f"not an athena-pack v1 container: {container}")
+    if hdr.get("format") not in ("altas-pack", "athena-pack") or int(hdr.get("version", 0)) != 1:
+        raise SystemExit(f"not an altas-pack v1 container: {container}")
     exp = hdr.get("experts") or {}
     if exp.get("mode") == "split":
         raise SystemExit(f"container is already split: {container}")
@@ -150,7 +150,7 @@ def split_container(container, out_dir, ranks, rank_pattern="experts_rank{rank}.
     rec_align = int(exp.get("record_align", 4096))
     src_fd = os.open(container, os.O_RDONLY | os.O_CLOEXEC)
 
-    # 1) common.athena: all dense/BF16/MTP/Engram tensors, then packed Engram scales
+    # 1) common.altas: all dense/BF16/MTP/Engram tensors, then packed Engram scales
     common_path = os.path.join(out_dir, common_name)
     if skip_common:
         if not os.path.isfile(common_path):
@@ -237,7 +237,7 @@ def split_container(container, out_dir, ranks, rank_pattern="experts_rank{rank}.
         new_entries = [[int(e[0]), int(e[1]), data_base + (int(e[2]) - span_lo), int(e[3])]
                        for e in ent_sorted]
         rh = {
-            "format": "athena-experts",
+            "format": "altas-experts",
             "version": 1,
             "rank": r,
             "layout": exp["layout"],
@@ -255,11 +255,11 @@ def split_container(container, out_dir, ranks, rank_pattern="experts_rank{rank}.
     if runtime_dir:
         runtime_dir = os.path.abspath(runtime_dir)
         os.makedirs(runtime_dir, exist_ok=True)
-        for name in ("common.athena", "model.athena") + tuple(rank_pattern.format(rank=r) for r in (0, 1)):
+        for name in ("common.altas", "model.altas") + tuple(rank_pattern.format(rank=r) for r in (0, 1)):
             p = os.path.join(runtime_dir, name)
             if os.path.lexists(p):
                 os.remove(p)
-        os.symlink(common_path, os.path.join(runtime_dir, "common.athena"))
+        os.symlink(common_path, os.path.join(runtime_dir, "common.altas"))
         for r, rpath in produced:
             os.symlink(rpath, os.path.join(runtime_dir, rank_pattern.format(rank=r)))
         if weights_dir:
@@ -277,14 +277,14 @@ def split_container(container, out_dir, ranks, rank_pattern="experts_rank{rank}.
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--container", required=True, help="existing unified model.athena (read-only)")
+    ap.add_argument("--container", required=True, help="existing unified model.altas (read-only)")
     ap.add_argument("--out-dir", required=True, help="output directory")
     ap.add_argument("--ranks", default="0,1", help="comma-separated ranks to write (e.g. 0 or 1 or 0,1)")
     ap.add_argument("--rank-pattern", default="experts_rank{rank}.bin")
-    ap.add_argument("--common-name", default="common.athena")
+    ap.add_argument("--common-name", default="common.altas")
     ap.add_argument("--runtime-dir", default="", help="optional ready-to-run dir with symlinks + support files")
     ap.add_argument("--weights", default="", help="original weights dir providing config/tokenizer/pop maps (for --runtime-dir)")
-    ap.add_argument("--skip-common", action="store_true", help="reuse existing common.athena in --out-dir; append/update only rank file(s)")
+    ap.add_argument("--skip-common", action="store_true", help="reuse existing common.altas in --out-dir; append/update only rank file(s)")
     a = ap.parse_args()
     ranks = [int(x) for x in a.ranks.split(",") if x.strip() != ""]
     for r in ranks:

@@ -9,24 +9,24 @@ Combines all proven techniques from ds41x, FlashMoE, and SGLang SSD Expert Pack:
 """
 import os, struct
 import numpy as np
-from athena_kfd import MEM_CACHED
+from altas_kfd import MEM_CACHED
 
 
 def load_owners_asym(weights_dir, n_layers, n_routed, r0_ratio=None, hot_frac=None, cold_r0_ratio=None):
     """Build globally-optimal popularity-stratified disjoint ownership from ds41-pop.f32.
       - Hot tier (global top `hot_frac` marginal-probability experts across all layers -> flatter layers get more
-        RAM slots, sharper layers get fewer): `r0_ratio` split (default 50/50 symmetric, env ATHENA_HOT_R0_RATIO).
+        RAM slots, sharper layers get fewer): `r0_ratio` split (default 50/50 symmetric, env ALTAS_HOT_R0_RATIO).
       - Cold SSD tier (global bottom `1 - hot_frac` experts): `cold_r0_ratio` split (default 50/50 symmetric,
-        env ATHENA_COLD_R0_RATIO — override via env per deployment when nodes have asymmetric NVMe speed)."""
+        env ALTAS_COLD_R0_RATIO — override via env per deployment when nodes have asymmetric NVMe speed)."""
     if r0_ratio is None:
-        r0_ratio = float(os.environ.get("ATHENA_HOT_R0_RATIO", "0.50"))
+        r0_ratio = float(os.environ.get("ALTAS_HOT_R0_RATIO", "0.50"))
     if hot_frac is None:
-        hot_frac = float(os.environ.get("ATHENA_HOT_FRAC", "0.80"))
+        hot_frac = float(os.environ.get("ALTAS_HOT_FRAC", "0.80"))
     if cold_r0_ratio is None:
-        cold_r0_ratio = float(os.environ.get("ATHENA_COLD_R0_RATIO", "0.50"))
-    # Ownership split is independent of ATHENA_POP (the hydration/ranking map) so repacked per-rank
-    # expert stores stay valid when switching maps. Override with ATHENA_OWNERS_MAP if needed.
-    pop_name = os.environ.get("ATHENA_OWNERS_MAP", "ds41-pop.f32")
+        cold_r0_ratio = float(os.environ.get("ALTAS_COLD_R0_RATIO", "0.50"))
+    # Ownership split is independent of ALTAS_POP (the hydration/ranking map) so repacked per-rank
+    # expert stores stay valid when switching maps. Override with ALTAS_OWNERS_MAP if needed.
+    pop_name = os.environ.get("ALTAS_OWNERS_MAP", "ds41-pop.f32")
     pop_p = os.path.join(weights_dir, pop_name)
     if os.path.isfile(pop_p):
         pop = np.fromfile(pop_p, dtype=np.float32)
@@ -148,13 +148,13 @@ def prompt_lookup_draft(history, min_match=4, max_k=5):
 #   * propose up to LOOKUP_MAX_K following tokens, bounded by the verify budget;
 #   * the lookup and DSpark drafts COMPETE per slot through a learned cost gate; DSpark remains
 #     the fallback on every step where lookup has no long match.
-LOOKUP_ENABLED = os.environ.get("ATHENA_LOOKUP", "1") != "0"
-LOOKUP_MIN_MATCH = int(os.environ.get("ATHENA_LOOKUP_MIN", "3"))    # min match length
-LOOKUP_KEY = int(os.environ.get("ATHENA_LOOKUP_KEY", "3"))          # hash key length
-LOOKUP_MAX_K = int(os.environ.get("ATHENA_LOOKUP_MAX_K", "6"))      # max lookup drafts
-LOOKUP_MATCH_CAP = int(os.environ.get("ATHENA_LOOKUP_CAP", "64"))   # longest match considered
-LOOKUP_CHAIN = int(os.environ.get("ATHENA_LOOKUP_CHAIN", "8"))      # candidates per key
-LOOKUP_WINDOW = int(os.environ.get("ATHENA_LOOKUP_WINDOW", "65536"))  # max n-grams kept per slot
+LOOKUP_ENABLED = os.environ.get("ALTAS_LOOKUP", "1") != "0"
+LOOKUP_MIN_MATCH = int(os.environ.get("ALTAS_LOOKUP_MIN", "3"))    # min match length
+LOOKUP_KEY = int(os.environ.get("ALTAS_LOOKUP_KEY", "3"))          # hash key length
+LOOKUP_MAX_K = int(os.environ.get("ALTAS_LOOKUP_MAX_K", "6"))      # max lookup drafts
+LOOKUP_MATCH_CAP = int(os.environ.get("ALTAS_LOOKUP_CAP", "64"))   # longest match considered
+LOOKUP_CHAIN = int(os.environ.get("ALTAS_LOOKUP_CHAIN", "8"))      # candidates per key
+LOOKUP_WINDOW = int(os.environ.get("ALTAS_LOOKUP_WINDOW", "65536"))  # max n-grams kept per slot
 VERIFY_ROWS = 192                                                # _step_tokens_medium hard limit
 
 

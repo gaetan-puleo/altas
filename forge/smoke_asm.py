@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal gfx1151 assembly kernels for Athena self-tests (zero HIP)."""
+"""Minimal gfx1151 Forge assembly kernels for Altas self-tests (zero HIP)."""
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

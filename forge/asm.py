@@ -1,4 +1,4 @@
-"""q4asm: a small assembler-generator library for gfx1151 (RDNA 3.5, wave32) compute kernels.
+"""Forge: a small gfx1151 (RDNA 3.5, wave32) assembly kernel generator (derived from q4asm).
 
 Every GPU kernel of the q4 engine is a Python function that drives one `Kernel` object; there is no HIP source.
 What the library does so the kernels do not have to:

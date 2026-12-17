@@ -38,8 +38,8 @@ except Exception:
 
 def _mlock_arrays(arrays, what="engram"):
     """Pin RAM arrays with mlock so the kernel does not swap out hot runtime tables.
-    Opt-out with ATHENA_MLOCK_ENGRAM=0; harmless fallback if mlock fails or RLIMIT forbids it."""
-    if _MLOCK is None or os.environ.get("ATHENA_MLOCK_ENGRAM", "1") == "0":
+    Opt-out with ALTAS_MLOCK_ENGRAM=0; harmless fallback if mlock fails or RLIMIT forbids it."""
+    if _MLOCK is None or os.environ.get("ALTAS_MLOCK_ENGRAM", "1") == "0":
         return False
     total = 0
     ok = True
@@ -276,14 +276,14 @@ class EngramWeightTable:
             os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
         except OSError:
             pass
-        want_od = (os.environ.get("ATHENA_ENGRAM_ODIRECT", "1") != "0") and (_PREAD is not None)
+        want_od = (os.environ.get("ALTAS_ENGRAM_ODIRECT", "1") != "0") and (_PREAD is not None)
         self.fd_od = -1
         if want_od and hasattr(os, "O_DIRECT"):
             try:
                 self.fd_od = os.open(path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
             except OSError:
                 self.fd_od = -1
-        self._od_min_rows = int(os.environ.get("ATHENA_ENGRAM_ODIRECT_MIN_ROWS", "192"))
+        self._od_min_rows = int(os.environ.get("ALTAS_ENGRAM_ODIRECT_MIN_ROWS", "192"))
         self._tls = threading.local()
         self.base = int(data_offset)
         self.shape = tuple(int(s) for s in shape)
@@ -293,7 +293,7 @@ class EngramWeightTable:
             raise ValueError(shape)
         self.workers = int(workers)
         if cache_rows is None:
-            cache_rows = int(os.environ.get("ATHENA_ENGRAM_ROW_CACHE", "0"))
+            cache_rows = int(os.environ.get("ALTAS_ENGRAM_ROW_CACHE", "0"))
         self.cache_rows = max(0, int(cache_rows))
         self._cache = collections.OrderedDict() if self.cache_rows else None
         self.hits = 0

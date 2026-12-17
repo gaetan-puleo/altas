@@ -1,4 +1,4 @@
-"""Model-agnostic Multi-Conversation Serving Engine for Athena (100% pure Python, zero deps).
+"""Model-agnostic Multi-Conversation Serving Engine for Altas (100% pure Python, zero deps).
 
 Reusable across ANY model under models/<name>/:
   1. RadixPrefixCache    : LRU prefix-matched KV snapshot pool (shares system+tools prompts & multi-turn KV across 32+ conversations).
@@ -177,7 +177,7 @@ class ContinuousScheduler:
         for sid in range(self.max_batch):
             self.adapter.alloc_slot(sid)
 
-        self._thread = threading.Thread(target=self._engine_loop, name="athena-scheduler", daemon=True)
+        self._thread = threading.Thread(target=self._engine_loop, name="altas-scheduler", daemon=True)
         self._thread.start()
 
     def submit(self, req):
@@ -324,7 +324,7 @@ class ContinuousScheduler:
 
     @staticmethod
     def _is_fatal_dist_err(e):
-        return isinstance(e, (BrokenPipeError, ConnectionResetError, EOFError)) or "athena_dist:" in str(e)
+        return isinstance(e, (BrokenPipeError, ConnectionResetError, EOFError)) or "altas_dist:" in str(e)
 
     def _admit_waiting(self):
         """Admit waiting requests into free GPU KV slots (prefix-cache aware + prompt-packed multi-request prefill!)."""
@@ -406,7 +406,7 @@ class ContinuousScheduler:
 
         # 1) Multi-Slot Packed CED + Request-Boundary SP-Encoder WMMA Prefill for >= 2 fresh prompts!
         # Packs up to 2048 total tokens per mega-batch (e.g. C4x512, C8x256, C16x128, C32x64) -> 100% bit-exact!
-        can_ced_pack = hasattr(self.adapter, "prefill_slots_ced_pack") and len(staged) >= 2 and os.environ.get("ATHENA_CED_PACK", "1") != "0"
+        can_ced_pack = hasattr(self.adapter, "prefill_slots_ced_pack") and len(staged) >= 2 and os.environ.get("ALTAS_CED_PACK", "1") != "0"
         ced_elig = []
         rest_staged = []
         for req, sid, ml in staged:
@@ -420,7 +420,7 @@ class ContinuousScheduler:
             ced_elig = []
 
         # Dispatch CED-SP packed mega-batches of sum(len) <= 2176 (so 4x515=2060 packs into 1 balanced 2:2 pass!)
-        ced_cap = min(2304, max(256, int(os.environ.get("ATHENA_CED_PACK_MAX", "2176"))))
+        ced_cap = min(2304, max(256, int(os.environ.get("ALTAS_CED_PACK_MAX", "2176"))))
         while len(ced_elig) >= 2:
             mb = []; mb_toks = 0
             rem_next = []
@@ -617,7 +617,7 @@ class ContinuousScheduler:
                 slot_ids = [r.slot_id for r in cur_batch]
                 in_toks = [r.next_tok for r in cur_batch]
                 all_greedy = all(r.temperature <= 0.0 for r in cur_batch)
-                max_b_samp = int(os.environ.get("ATHENA_BATCH_SPEC_MAX_SAMP", "16"))
+                max_b_samp = int(os.environ.get("ALTAS_BATCH_SPEC_MAX_SAMP", "16"))
                 max_b_spec = 64 if all_greedy else max_b_samp
                 min_rem = min(r.max_tokens - len(r.gen_ids) for r in cur_batch)
                 can_batch_spec = (

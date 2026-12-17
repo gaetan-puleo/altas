@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""athena_kfd — 100% pure-Python /dev/kfd runtime for AMD Strix Halo (gfx1151).
+"""altas_kfd — 100% pure-Python /dev/kfd runtime for AMD Strix Halo (gfx1151).
 
 No C code, no HIP, no ROCm at run time. Talks directly to /dev/kfd and /dev/dri/renderD*
 using Linux ioctls, mmap, ELF64 .hsaco loading, and gfx1151 PM4 compute packets.
@@ -179,7 +179,7 @@ class Gpu:
         self.code_dirty = False
         try:
             if lock:
-                lock_path = os.environ.get("ATHENA_LOCK", os.path.expanduser("~/gpu.lock"))
+                lock_path = os.environ.get("ALTAS_LOCK", os.path.expanduser("~/gpu.lock"))
                 self._lockf = open(lock_path, "w")
                 fcntl.flock(self._lockf, fcntl.LOCK_EX)
             self._open_device()
@@ -337,15 +337,15 @@ class Gpu:
             shape = (shape,)
         dt = np.dtype(dtype)
         nbytes = int(np.prod(shape)) * dt.itemsize
-        trace_dir = os.environ.get("ATHENA_MEM_TRACE_DIR")
+        trace_dir = os.environ.get("ALTAS_MEM_TRACE_DIR")
         if trace_dir and nbytes >= (1 << 20):
             try:
                 import sys as _sys
                 f = _sys._getframe(1)
-                while f is not None and os.path.basename(f.f_code.co_filename) == "athena_kfd.py":
+                while f is not None and os.path.basename(f.f_code.co_filename) == "altas_kfd.py":
                     f = f.f_back
                 where = f"{os.path.basename(f.f_code.co_filename)}:{f.f_lineno} {f.f_code.co_name}" if f else "?"
-                with open(os.path.join(trace_dir, f"athena_mem_{os.getpid()}.log"), "a") as fh:
+                with open(os.path.join(trace_dir, f"altas_mem_{os.getpid()}.log"), "a") as fh:
                     fh.write(f"{nbytes} {where}\n")
             except Exception:
                 pass

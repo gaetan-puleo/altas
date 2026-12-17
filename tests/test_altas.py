@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Core Athena runtime tests (model-agnostic: /dev/kfd + smoke.hsaco)."""
+"""Core Altas runtime tests (model-agnostic: /dev/kfd + smoke.hsaco)."""
 import os, sys
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, ROOT)
-from athena_kfd import Gpu
+from altas_kfd import Gpu
 
 
 def main():

@@ -3,7 +3,7 @@
 
 Zero C, zero C++, zero HIP, zero ROCm at run time.
 Features:
-  - Full Tensor Parallelism (TP=2) + Expert Parallelism (EP=2) over dual-cable Thunderbolt (athena_dist.py)
+  - Full Tensor Parallelism (TP=2) + Expert Parallelism (EP=2) over dual-cable Thunderbolt (altas_dist.py)
   - 100% GPU Hyper-Connections (k_f32_gemv, k_hc_pre, k_hc_post) & 198 GB/s k_mxfp4_gemv
   - Disjoint popularity-ranked hot-expert cache across both machines' 248 GiB unified RAM (ds41-pop.f32)
   - Parallel os.pread + POSIX_FADV_DONTNEED cold-miss loader (never pollutes OS page cache)
@@ -63,8 +63,8 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
-from athena_kfd import Gpu, MEM_CACHED
-from athena_dist import (
+from altas_kfd import Gpu, MEM_CACHED
+from altas_dist import (
     Link, PeerProcess, detect_second_cable,
     CMD_RESET, CMD_STEP, CMD_QUIT, DEFAULT_PORT, DEFAULT_PEER, DEFAULT_TRANSPORT,
 )
@@ -171,7 +171,7 @@ def _softmax(x):
 
 
 class DeepSeekV41:
-    """DeepSeek-V4.1-Flash engine supporting 1 machine or 2 machines (TP=2 + EP=2 via athena_dist)."""
+    """DeepSeek-V4.1-Flash engine supporting 1 machine or 2 machines (TP=2 + EP=2 via altas_dist)."""
 
     def __init__(self, weights_dir=DEFAULT_WEIGHTS, gpu=None, link=None, max_seq=1048576,
                  cache_gb=None, preload_gb=0.0, load_weights=False):
@@ -182,8 +182,8 @@ class DeepSeekV41:
         self.world = self.link.world_size
         self.max_seq = max_seq
         if cache_gb is None:
-            cache_gb = float(os.environ.get("ATHENA_CACHE_GB", "64.0"))
-        self._min_free_bytes = int(float(os.environ.get("ATHENA_MIN_FREE_GB", "3.5")) * (1024 ** 3))
+            cache_gb = float(os.environ.get("ALTAS_CACHE_GB", "64.0"))
+        self._min_free_bytes = int(float(os.environ.get("ALTAS_MIN_FREE_GB", "3.5")) * (1024 ** 3))
         exp_gb = 17.93 / 1024.0
         self.preload_count = int(preload_gb / exp_gb)
 
@@ -214,30 +214,33 @@ class DeepSeekV41:
             "engram_compressed_vocab_size": t["engram_compressed_vocab_size"],
             "engram_pad_id": t["engram_pad_token_id"],
         }
-        # Single-file packed container (model.athena) auto-detected; otherwise legacy safetensors.
+        # Single-file packed container (model.altas) auto-detected; otherwise legacy safetensors.
         self._packed = None
         self._packed_path = None
         self._packed_mm = None
         self._packed_fh = None
         self._packed_raw_fd = None
-        packed_p = os.path.join(weights_dir, "model.athena")
-        common_p = os.path.join(weights_dir, "common.athena")
+        packed_p = os.path.join(weights_dir, "model.altas")
+        common_p = os.path.join(weights_dir, "common.altas")
+        # Legacy pre-rename container names (model.athena / common.athena) remain readable.
+        packed_legacy = os.path.join(weights_dir, "model.athena")
+        common_legacy = os.path.join(weights_dir, "common.athena")
         sel_packed = None
-        if os.environ.get("ATHENA_PACKED", "1") != "0":
-            if os.path.isfile(packed_p):
-                sel_packed = packed_p
-            elif os.path.isfile(common_p):
-                sel_packed = common_p
+        if os.environ.get("ALTAS_PACKED", "1") != "0":
+            for cand in (packed_p, common_p, packed_legacy, common_legacy):
+                if os.path.isfile(cand):
+                    sel_packed = cand
+                    break
         if sel_packed is not None:
             self._packed_path = sel_packed
             with open(sel_packed, "rb") as fh:
                 hl = struct.unpack("<Q", fh.read(8))[0]
                 self._packed = json.loads(fh.read(hl))
-            if self._packed.get("format") != "athena-pack" or int(self._packed.get("version", 0)) != 1:
+            if self._packed.get("format") not in ("altas-pack", "athena-pack") or int(self._packed.get("version", 0)) != 1:
                 raise RuntimeError(f"unsupported packed container {sel_packed}")
-            if os.path.basename(sel_packed) == "common.athena":
+            if os.path.basename(sel_packed) in ("common.altas", "common.athena"):
                 if (self._packed.get("experts") or {}).get("mode") != "split":
-                    raise RuntimeError(f"common.athena without split expert metadata: {sel_packed}")
+                    raise RuntimeError(f"common.altas without split expert metadata: {sel_packed}")
             self.index = {name: os.path.basename(sel_packed) for name in self._packed["tensors"]}
         else:
             self.index = json.load(open(os.path.join(weights_dir, "model.safetensors.index.json")))["weight_map"]
@@ -322,7 +325,7 @@ class DeepSeekV41:
 
     def _engram_weight_table(self, name):
         """Read-optimized Engram FP8 weight table via parallel scatter-gather pread (no 98 GB mmap)."""
-        workers = int(os.environ.get("ATHENA_ENGRAM_WORKERS", "64"))
+        workers = int(os.environ.get("ALTAS_ENGRAM_WORKERS", "64"))
         if self._packed is not None:
             h = self._packed["tensors"][name]
             lo, hi = h["data_offsets"]
@@ -410,7 +413,7 @@ class DeepSeekV41:
         """Kick off deterministic background SSD reads for upcoming Engram layers (L=1, 14) on rank 0.
         Uses a 1-worker coordinator so Layer 1 finishes with full NVMe IOPS during Layer 0, then
         Layer 14 streams completely behind Layers 1..13. 100% bit-identical to synchronous fetch."""
-        if os.environ.get("ATHENA_ENGRAM_PREFETCH", "1") == "0":
+        if os.environ.get("ALTAS_ENGRAM_PREFETCH", "1") == "0":
             return
         if self.world > 1 and self.rank != 0:
             return
@@ -456,7 +459,7 @@ class DeepSeekV41:
     def _pread_tensor_into(self, name, dst_u8):
         """Read tensor directly from NVMe via os.pread + POSIX_FADV_DONTNEED (zero page-cache pollution!)."""
         if self._packed is not None:
-            fname = "model.athena"
+            fname = "model.altas"
             h = self._packed["tensors"][name]
             pair = self.raw_fds.get(fname)
             if pair is None:
@@ -769,9 +772,9 @@ class DeepSeekV41:
         self.pf_lens_submits = 0
         self.pf_lens_used = 0
         self.pf_lens_reaped = 0
-        self._evict_policy = os.environ.get("ATHENA_EVICT_POLICY", "unhit_decay")
-        self._evict_window = int(os.environ.get("ATHENA_EVICT_WINDOW", "128"))
-        self._evict_tau = float(os.environ.get("ATHENA_EVICT_TAU", "2048"))
+        self._evict_policy = os.environ.get("ALTAS_EVICT_POLICY", "unhit_decay")
+        self._evict_window = int(os.environ.get("ALTAS_EVICT_WINDOW", "128"))
+        self._evict_tau = float(os.environ.get("ALTAS_EVICT_TAU", "2048"))
         self._evict_clock = 0
         self._exp_last = {}
         self._exp_preloaded = set()
@@ -781,16 +784,16 @@ class DeepSeekV41:
         self._prev_step_touched = set()
         self._slot_ptrs = np.zeros((hp["n_layers"], hp["n_routed"], 6), dtype=np.uint64)
         # Opt-in fast (lossy) mode flags — ALL strictly OFF by default (default path is 100% bit-exact!).
-        self._fast_cold_skip = os.environ.get("ATHENA_FAST_COLD_SKIP", "0") not in ("", "0")
-        self._fast_cold_max_w = float(os.environ.get("ATHENA_FAST_COLD_MAX_W", "2.0"))
-        self._fast_cold_min_hits = int(os.environ.get("ATHENA_FAST_COLD_MIN_HITS", "1"))
-        self._fast_cold_renorm = os.environ.get("ATHENA_FAST_COLD_RENORM", "1") not in ("", "0")
-        self._fast_cold_bg = os.environ.get("ATHENA_FAST_COLD_BG", "1") not in ("", "0")
-        self._fast_cold_bg_inflight = int(os.environ.get("ATHENA_FAST_COLD_BG_INFLIGHT", "2"))
-        self._fast_spec_boost = float(os.environ.get("ATHENA_FAST_SPEC_BOOST", "1.0"))
+        self._fast_cold_skip = os.environ.get("ALTAS_FAST_COLD_SKIP", "0") not in ("", "0")
+        self._fast_cold_max_w = float(os.environ.get("ALTAS_FAST_COLD_MAX_W", "2.0"))
+        self._fast_cold_min_hits = int(os.environ.get("ALTAS_FAST_COLD_MIN_HITS", "1"))
+        self._fast_cold_renorm = os.environ.get("ALTAS_FAST_COLD_RENORM", "1") not in ("", "0")
+        self._fast_cold_bg = os.environ.get("ALTAS_FAST_COLD_BG", "1") not in ("", "0")
+        self._fast_cold_bg_inflight = int(os.environ.get("ALTAS_FAST_COLD_BG_INFLIGHT", "2"))
+        self._fast_spec_boost = float(os.environ.get("ALTAS_FAST_SPEC_BOOST", "1.0"))
         self.fast_cold_skipped = 0
         self.fast_cold_bg_submits = 0
-        self._trace_dir = os.environ.get("ATHENA_TRACE_DIR", "")
+        self._trace_dir = os.environ.get("ALTAS_TRACE_DIR", "")
         self._trace_fh = None
         asym, asym_name = load_owners_asym(self.path, hp["n_layers"], hp["n_routed"])
         if asym is not None and self.world == 2:
@@ -1155,7 +1158,7 @@ class DeepSeekV41:
 
     def _init_expert_repack(self):
         """Open per-rank v2 contiguous expert store (weights-first + compressed E8M0 scales)."""
-        if os.environ.get("ATHENA_REPACK", "1") == "0":
+        if os.environ.get("ALTAS_REPACK", "1") == "0":
             return
         if self._packed is not None:
             offs, slot_sz = self._ensure_exp_layout()
@@ -1175,7 +1178,7 @@ class DeepSeekV41:
                 with open(rpath, "rb") as fh:
                     hl = struct.unpack("<Q", fh.read(8))[0]
                     rh = json.loads(fh.read(hl))
-                if (rh.get("format") != "athena-experts" or int(rh.get("version", 0)) != 1 or
+                if (rh.get("format") not in ("altas-experts", "athena-experts") or int(rh.get("version", 0)) != 1 or
                         int(rh.get("rank", -1)) != self.rank or
                         rh.get("layout") != exp.get("layout") or
                         int(rh.get("weights_bytes", -1)) != int(exp["weights_bytes"]) or
@@ -1207,7 +1210,7 @@ class DeepSeekV41:
                   f"{store_b/1e9:.1f} GB compressed), owners_map={exp.get('owners_map')}",
                   file=sys.stderr, flush=True)
             return
-        env_dir = os.environ.get("ATHENA_REPACK_DIR")
+        env_dir = os.environ.get("ALTAS_REPACK_DIR")
         if env_dir:
             dirs = [env_dir if os.path.isabs(env_dir) else os.path.join(self.path, env_dir)]
         else:
@@ -1319,9 +1322,9 @@ class DeepSeekV41:
 
     def _preload_hot_experts(self):
         """Disjointly preload the top popular experts from the configured preload map
-        (ATHENA_PRELOAD_MAP, falling back to ATHENA_POP / ds41-pop.f32) across rank 0 & rank 1."""
-        pop_name = (os.environ.get("ATHENA_PRELOAD_MAP")
-                    or os.environ.get("ATHENA_POP")
+        (ALTAS_PRELOAD_MAP, falling back to ALTAS_POP / ds41-pop.f32) across rank 0 & rank 1."""
+        pop_name = (os.environ.get("ALTAS_PRELOAD_MAP")
+                    or os.environ.get("ALTAS_POP")
                     or "ds41-pop.f32")
         pop_path = os.path.join(self.path, pop_name)
         if not os.path.exists(pop_path):
@@ -1411,7 +1414,7 @@ class DeepSeekV41:
     def _fast_filter_tok_experts(self, L, tok_items):
         """Opt-in fast (lossy) mode: skip cold SSD experts for one token's local routed list [(eid, w), ...],
         locally renormalize kept weights to preserve layer FFN scale, and optionally warm skipped experts
-        asynchronously in the background. Never called when ATHENA_FAST_COLD_SKIP=0 (default)."""
+        asynchronously in the background. Never called when ALTAS_FAST_COLD_SKIP=0 (default)."""
         if not tok_items:
             return tok_items
         cache = self.exp_cache
@@ -1464,7 +1467,7 @@ class DeepSeekV41:
         self._step_touched = set()
 
     def _evict_lfu_lru(self, pinned=None):
-        """Sampled cache victim selection (ATHENA_EVICT_POLICY):
+        """Sampled cache victim selection (ALTAS_EVICT_POLICY):
         unhit_decay (default): O(1) evict least-popular untouched preloaded keys first, then decayed LFU-LRU
         with Least-Stale protection for current/previous step experts;
         unhit: O(1) untouched preloaded keys first, then LFU-LRU;
@@ -1828,7 +1831,7 @@ class DeepSeekV41:
     def _fetch_experts_parallel(self, L, eids, is_prefill=False, counts=None):
         """Fetch local experts for layer L: hits & in-flight prefetches are instant, cold misses read in parallel.
         When is_prefill=True and the decode cache is full, cold prefill misses stream into a reusable scratch ring
-        instead of evicting hot decode experts; the top `ATHENA_PREFILL_ADMIT` cold experts (ranked by how many
+        instead of evicting hot decode experts; the top `ALTAS_PREFILL_ADMIT` cold experts (ranked by how many
         prompt tokens selected them) are instead admitted to the cache to predict reuse during decode/turns."""
         out, _ready, wait_state = self._fetch_experts_begin(L, eids, is_prefill=is_prefill, counts=counts)
         if wait_state is not None:
@@ -2458,7 +2461,7 @@ class DeepSeekV41:
 
     def _ensure_prefill_runner(self, n_tokens):
         """Size prefill scratch to the actual prompt bucket (multiple of 128, min 128).
-        Keeps scratch up to B=2048 resident across requests (ATHENA_KEEP_PF_SCRATCH=1) to eliminate
+        Keeps scratch up to B=2048 resident across requests (ALTAS_KEEP_PF_SCRATCH=1) to eliminate
         ~600 ms/req KFD alloc+fault overhead, while shrinking oversized (>2048) buffers to prevent OOM."""
         want = max(128, ((int(n_tokens) + 127) // 128) * 128)
         cur = self._pf_runner
@@ -2474,10 +2477,10 @@ class DeepSeekV41:
         return self._pf_runner
 
     def _release_prefill_scratch(self):
-        """Free PrefillRunner GPU buffers when oversized (>2304), low RAM, or ATHENA_KEEP_PF_SCRATCH=0.
+        """Free PrefillRunner GPU buffers when oversized (>2304), low RAM, or ALTAS_KEEP_PF_SCRATCH=0.
         Default keeps B<=2304 resident so repeated prefills pay 0 ms alloc/free overhead."""
         pf = self._pf_runner
-        keep = os.environ.get("ATHENA_KEEP_PF_SCRATCH", "1") != "0"
+        keep = os.environ.get("ALTAS_KEEP_PF_SCRATCH", "1") != "0"
         if pf is not None and keep and pf.batch_size <= 2304:
             try:
                 avail_kb = 0
@@ -3664,7 +3667,7 @@ def main():
     ap.add_argument("--transport", choices=("tcp", "usb4", "tbstream"), default=DEFAULT_TRANSPORT,
                     help="bulk-data transport: 'tcp' (thunderbolt_net), 'usb4' (tbrelay), or 'tbstream' (direct /dev/tbstream)")
     ap.add_argument("--preload-gb", type=float, default=0.0, help="GiB of popular experts to preload per machine")
-    ap.add_argument("--cache-gb", type=float, default=None, help="max GiB of routed experts cached per machine (default: ATHENA_CACHE_GB or 64)")
+    ap.add_argument("--cache-gb", type=float, default=None, help="max GiB of routed experts cached per machine (default: ALTAS_CACHE_GB or 64)")
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("-n", "--max-tokens", type=int, default=16)
     ap.add_argument("--warm", action="store_true", help="run a second pass to measure 100%% RAM-hot speed")

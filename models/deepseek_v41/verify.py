@@ -10,7 +10,7 @@ Saturated decode-path verification:
 """
 import ctypes, math, os, struct, sys, time
 import numpy as np
-from athena_kfd import MEM_CACHED
+from altas_kfd import MEM_CACHED
 
 
 class _KfdQueue(ctypes.Structure):
@@ -79,8 +79,8 @@ _C_ENG_UNPACK = None
 _C_DSPARK_MOE = None
 try:
     _root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-    _fast_so = os.path.join(_root_dir, "build", "libathena_fast.so")
-    if os.path.isfile(_fast_so) and os.environ.get("ATHENA_C_FAST", "1") != "0":
+    _fast_so = os.path.join(_root_dir, "build", "libaltas_fast.so")
+    if os.path.isfile(_fast_so) and os.environ.get("ALTAS_C_FAST", "1") != "0":
         _flib = ctypes.CDLL(_fast_so)
         _cmf = _flib.c_verify_moe_fast
         _cmf.argtypes = [
@@ -259,7 +259,7 @@ class VerifyRunner:
         self._e3_b = self.eh3.ctypes.data
         self._ea_b = self.eha.ctypes.data
         self._eo_b = self.eo.ctypes.data
-        self._split_moe = (os.environ.get("ATHENA_SPLIT_MOE", "1") != "0")
+        self._split_moe = (os.environ.get("ALTAS_SPLIT_MOE", "1") != "0")
         self._seq_c = {2: (0, 1), 3: (0, 1, 2), 4: (0, 1, 2, 3)}
         self._has_p8_me = ("k_p8_5120_t2_me" in g.kt and "k_p8_2304_t2_me" in g.kt)
 
@@ -273,18 +273,18 @@ class VerifyRunner:
         self.cap_h = [g.alloc((K, dim), np.float32, MEM_CACHED) for _ in range(3)]
 
         # Optional n+1 router-lens measurement/prefetch (both default off):
-        #   ATHENA_PRED_PROBE=1      -> log prediction accuracy (measurement only)
-        #   ATHENA_PREFETCH_LENS=1   -> prefetch cold own-rank predicted experts for layer L+1
-        self._probe_measure = os.environ.get("ATHENA_PRED_PROBE", "") not in ("", "0")
-        self._pf_lens = os.environ.get("ATHENA_PREFETCH_LENS", "") not in ("", "0")
-        self._pf_topk = int(os.environ.get("ATHENA_PF_TOPK", "2"))
-        self._pf_max = int(os.environ.get("ATHENA_PF_MAX", "1"))
-        self._pf_inflight = int(os.environ.get("ATHENA_PF_INFLIGHT", "8"))
-        self._pf_min_layer = int(os.environ.get("ATHENA_PF_MIN_LAYER", "1"))
-        self._pf_max_layer = int(os.environ.get("ATHENA_PF_MAX_LAYER", "39"))
-        self._pf_skip = {int(x) for x in os.environ.get("ATHENA_PF_SKIP_LAYERS", "").split(",") if x.strip()}
-        self._pf_min_votes = int(os.environ.get("ATHENA_PF_MIN_VOTES", "1"))
-        self._pf_allow_evict = os.environ.get("ATHENA_PF_ALLOW_EVICT", "0") not in ("", "0")
+        #   ALTAS_PRED_PROBE=1      -> log prediction accuracy (measurement only)
+        #   ALTAS_PREFETCH_LENS=1   -> prefetch cold own-rank predicted experts for layer L+1
+        self._probe_measure = os.environ.get("ALTAS_PRED_PROBE", "") not in ("", "0")
+        self._pf_lens = os.environ.get("ALTAS_PREFETCH_LENS", "") not in ("", "0")
+        self._pf_topk = int(os.environ.get("ALTAS_PF_TOPK", "2"))
+        self._pf_max = int(os.environ.get("ALTAS_PF_MAX", "1"))
+        self._pf_inflight = int(os.environ.get("ALTAS_PF_INFLIGHT", "8"))
+        self._pf_min_layer = int(os.environ.get("ALTAS_PF_MIN_LAYER", "1"))
+        self._pf_max_layer = int(os.environ.get("ALTAS_PF_MAX_LAYER", "39"))
+        self._pf_skip = {int(x) for x in os.environ.get("ALTAS_PF_SKIP_LAYERS", "").split(",") if x.strip()}
+        self._pf_min_votes = int(os.environ.get("ALTAS_PF_MIN_VOTES", "1"))
+        self._pf_allow_evict = os.environ.get("ALTAS_PF_ALLOW_EVICT", "0") not in ("", "0")
         self._probe = self._probe_measure
         self._probe_prev = None
         self._probe_stats = None
@@ -773,7 +773,7 @@ class VerifyRunner:
         st_bak = {L: (m.layers[L]["comp_kv_st"].copy(), m.layers[L]["comp_sc_st"].copy()) for L in self._comp_r2_layers}
         st_snaps = {}
 
-        if os.environ.get("ATHENA_PROFILE") == "1":
+        if os.environ.get("ALTAS_PROFILE") == "1":
             profile = True
         T = {"engram": 0.0, "read": 0.0, "attn": 0.0, "comp_idx": 0.0, "ffn_sh": 0.0, "moe": 0.0,
              "allred": 0.0, "gpu_ar1": 0.0, "net_ar1": 0.0, "gpu_ar2": 0.0, "net_ar2": 0.0, "head": 0.0}
@@ -1367,7 +1367,7 @@ class VerifyRunner:
             tot = sum(T.values())
             msg = f"  verify(K={K}) profile: " + " | ".join(f"{k}={v*1e3:.1f}ms" for k, v in sorted(T.items(), key=lambda x: -x[1])) + f" | sum={tot*1e3:.1f}ms"
             print(msg, flush=True)
-            pf = os.environ.get("ATHENA_PROFILE_FILE")
+            pf = os.environ.get("ALTAS_PROFILE_FILE")
             if pf:
                 with open(f"{pf}.{m.rank}", "a") as fh:
                     fh.write(msg + "\n")

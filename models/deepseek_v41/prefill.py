@@ -9,7 +9,7 @@ Implements Section 2.2 & 3.2.2 of DeepSeek_V41_Tech_Report.pdf:
 """
 import concurrent.futures, math, os, struct, sys, time
 import numpy as np
-from athena_kfd import MEM_CACHED
+from altas_kfd import MEM_CACHED
 
 
 def _fbits(x):
@@ -898,7 +898,7 @@ class PrefillRunner:
         n_ub = (M_loc + U - 1) // U
         sp_cand = [[None] * U for _ in range(n_ub)]
         sp_topk = [[np.empty(0, np.int32) for _ in range(U)] for _ in range(n_ub)]
-        _sp_prof = (os.environ.get("ATHENA_PF_SUBPROF") == "1")
+        _sp_prof = (os.environ.get("ALTAS_PF_SUBPROF") == "1")
         _S = {"e_eng": 0.0, "e_wkv": 0.0, "e_comp": 0.0, "e_h0": 0.0, "e_h1n": 0.0, "e_attn": 0.0,
               "e_ffn": 0.0, "e_ex1": 0.0, "e_mpk": 0.0, "e_mrd": 0.0, "e_mgpu": 0.0, "e_ex2": 0.0, "ced": 0.0}
         _dsa_built = False
@@ -1249,7 +1249,7 @@ class PrefillRunner:
 
         T = {"engram": 0.0, "read": 0.0, "hc": 0.0, "attn": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0}
         self._comp_bf_key = None
-        m._pf_admit_left = max(0, int(os.environ.get("ATHENA_PREFILL_ADMIT", "512")))
+        m._pf_admit_left = max(0, int(os.environ.get("ALTAS_PREFILL_ADMIT", "512")))
         m.engram_hasher.reset()
         eng_all = np.stack([m.engram_hasher.step(tid) for tid in token_ids], axis=0)
 
@@ -1559,11 +1559,11 @@ class PrefillRunner:
         g.launch("k_argmax_batch", (1, 1, 1), (256, 1, 1), [m.s_logits, m.s_am_id, m.s_am_val, m.local_vocab])
         g.finish()
         m.pos = M_full
-        if profile or os.environ.get("ATHENA_PROFILE") == "1":
+        if profile or os.environ.get("ALTAS_PROFILE") == "1":
             tot = sum(T.values())
             msg = "  CED prefill profile: " + " | ".join(f"{k}={v*1e3:.0f}ms" for k, v in sorted(T.items(), key=lambda x: -x[1])) + f" | sum={tot*1e3:.0f}ms"
             print(msg)
-            pf = os.environ.get("ATHENA_PROFILE_FILE")
+            pf = os.environ.get("ALTAS_PROFILE_FILE")
             if pf:
                 with open(f"{pf}.{m.rank}", "a") as fh:
                     fh.write(msg + "\n")
@@ -1726,7 +1726,7 @@ class PrefillRunner:
         t_all0 = time.perf_counter()
         T = {"engram": 0.0, "read": 0.0, "hc": 0.0, "attn": 0.0, "ffn_sh": 0.0, "moe": 0.0, "allred": 0.0}
         self._comp_bf_key = None
-        m._pf_admit_left = max(0, int(os.environ.get("ATHENA_PREFILL_ADMIT", "512")))
+        m._pf_admit_left = max(0, int(os.environ.get("ALTAS_PREFILL_ADMIT", "512")))
         for sl, L_r in zip(slots, lens):
             sl.ensure_capacity(L_r)
 
@@ -2497,7 +2497,7 @@ class PrefillRunner:
             for arr in pk_cap_h:
                 g.free(arr)
 
-        if os.environ.get("ATHENA_PROFILE") == "1" or os.environ.get("ATHENA_PF_SUBPROF") == "1":
+        if os.environ.get("ALTAS_PROFILE") == "1" or os.environ.get("ALTAS_PF_SUBPROF") == "1":
             dt_all = (time.perf_counter() - t_all0) * 1e3
             tot = sum(T.values())
             print(f"  [PF_PACK r={m.rank} K={K} M={M_full} Mdec={M_dec} sp={int(use_sp)}] " +

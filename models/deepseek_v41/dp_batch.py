@@ -11,7 +11,7 @@ import struct
 import time
 import sys
 import numpy as np
-from athena_kfd import MEM_CACHED
+from altas_kfd import MEM_CACHED
 
 
 def _fbits(x):

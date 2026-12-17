@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""athena — minimalist pure-Python CLI for /dev/kfd + per-model gfx1151 assembly kernels.
+"""altas — minimalist pure-Python CLI for /dev/kfd + Forge gfx1151 assembly kernels.
 
-  athena build [model]              assemble core + model(s) .hsaco kernels
-  athena check [model]              build if needed and run core + model(s) GPU tests
-  athena check --two-machines [--transport tcp|usb4]   also run 2-machine link tests
-  athena bench [model] [args...]    benchmark a model's assembly kernels on GPU
-  athena serve <model> [--port N]   start the HTTP API server (/health, /v1/models, /v1/completions)
-  athena models                     list isolated models under models/
-  athena kernels [model]            list compiled kernels (core or a model)
-  athena clean                      remove build/
-  athena doctor                     check /dev/kfd, assembler, and build artifacts
+  altas build [model]              assemble core + model(s) .hsaco kernels
+  altas check [model]              build if needed and run core + model(s) GPU tests
+  altas check --two-machines [--transport tcp|usb4]   also run 2-machine link tests
+  altas bench [model] [args...]    benchmark a model's assembly kernels on GPU
+  altas serve <model> [--port N]   start the HTTP API server (/health, /v1/models, /v1/completions)
+  altas models                     list isolated models under models/
+  altas kernels [model]            list compiled kernels (core or a model)
+  altas clean                      remove build/
+  altas doctor                     check /dev/kfd, assembler, and build artifacts
 """
 import fcntl, os, re, shutil, subprocess, sys
 
@@ -44,7 +44,7 @@ def _run(cmd):
 
 def _build_asm(gen_script, out_dir, name, kt_name, kt_sym, check_scratch=False):
     os.makedirs(out_dir, exist_ok=True)
-    asm_py = os.path.join(ROOT, "kernels", "asm.py")
+    asm_py = os.path.join(ROOT, "forge", "asm.py")
     kt_py = os.path.join(ROOT, "tools", "kernel-table.py")
     src_s = os.path.join(out_dir, f"{name}.s")
     src_h = os.path.join(out_dir, f"{name}.h")
@@ -58,7 +58,7 @@ def _build_asm(gen_script, out_dir, name, kt_name, kt_sym, check_scratch=False):
         for p in (src_s, src_h, hsaco):
             try: os.remove(p)
             except OSError: pass
-        sys.exit(f"athena: scratch memory refused in {src_s}")
+        sys.exit(f"altas: scratch memory refused in {src_s}")
     if _stale(hsaco, [src_s]):
         _run([GPUAS, *GPUAFLAGS, src_s, "-o", hsaco])
     if _stale(kt_h, [hsaco, kt_py]):
@@ -66,7 +66,7 @@ def _build_asm(gen_script, out_dir, name, kt_name, kt_sym, check_scratch=False):
 
 
 def cmd_build(argv):
-    _build_asm(os.path.join(ROOT, "kernels", "smoke_asm.py"), BUILD, "smoke", "kt-smoke.h", "kt_smoke")
+    _build_asm(os.path.join(ROOT, "forge", "smoke_asm.py"), BUILD, "smoke", "kt-smoke.h", "kt_smoke")
     targets = argv if argv else list_models()
     for m in targets:
         kpy = os.path.join(MODELS_DIR, m, "kernels.py")
@@ -87,7 +87,7 @@ def cmd_check(argv):
         if a == "--transport":
             transport = next(it, None)
             if not transport or transport.startswith("-"):
-                sys.exit("athena check: --transport requires a value (tcp|usb4)")
+                sys.exit("altas check: --transport requires a value (tcp|usb4)")
             continue
         if a.startswith("--transport="):
             transport = a.split("=", 1)[1]
@@ -96,11 +96,11 @@ def cmd_check(argv):
     argv = rest
     cmd_build(argv)
     targets = argv if argv else list_models()
-    lock_path = os.environ.get("ATHENA_LOCK", os.path.expanduser("~/gpu.lock"))
+    lock_path = os.environ.get("ALTAS_LOCK", os.path.expanduser("~/gpu.lock"))
     with open(lock_path, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         if not argv:
-            r = subprocess.run([PY, os.path.join(ROOT, "tests", "test_athena.py")], cwd=ROOT)
+            r = subprocess.run([PY, os.path.join(ROOT, "tests", "test_altas.py")], cwd=ROOT)
             if r.returncode != 0:
                 return r.returncode
         for m in targets:
@@ -127,7 +127,7 @@ def cmd_bench(argv):
     elif len(models) == 1 and (not argv or argv[0].startswith("-")):
         m, rest = models[0], argv
     else:
-        sys.exit(f"usage: athena bench <model> [options]   available: {', '.join(models)}")
+        sys.exit(f"usage: altas bench <model> [options]   available: {', '.join(models)}")
     cmd_build([m])
     os.execv(PY, [PY, os.path.join(MODELS_DIR, m, "model.py"), "--bench", *rest])
 
@@ -139,7 +139,7 @@ def cmd_serve(argv):
     elif len(models) == 1 and (not argv or argv[0].startswith("-")):
         m, rest = models[0], argv
     else:
-        sys.exit(f"usage: athena serve <model> [--port 8080]   available: {', '.join(models)}")
+        sys.exit(f"usage: altas serve <model> [--port 8080]   available: {', '.join(models)}")
     cmd_build([m])
     os.execv(PY, [PY, os.path.join(ROOT, "server.py"), m, *rest])
 
@@ -167,10 +167,10 @@ def cmd_kernels(argv):
         hsaco = os.path.join(BUILD, "smoke.hsaco")
         table = os.path.join(BUILD, "kt-smoke.h")
     if not os.path.exists(hsaco):
-        sys.exit(f"missing {hsaco}: run `athena build`")
+        sys.exit(f"missing {hsaco}: run `altas build`")
     code = (
         f"import sys; sys.path.insert(0, {ROOT!r}); "
-        f"from athena_kfd import Gpu; "
+        f"from altas_kfd import Gpu; "
         f"g = Gpu(hsaco={hsaco!r}, table={table!r}, lock=False); "
         f"print('\\\\n'.join(sorted(g.kt))); "
         f"print(f'\\\\n{{len(g.kt)}} kernels ({{len(g.missing())}} missing)', file=sys.stderr); "
@@ -205,7 +205,7 @@ def main():
         return 0
     fn = cmds.get(sys.argv[1])
     if not fn:
-        sys.exit(f"unknown command: {sys.argv[1]} (try `athena -h`)")
+        sys.exit(f"unknown command: {sys.argv[1]} (try `altas -h`)")
     return fn(sys.argv[2:])
 
 

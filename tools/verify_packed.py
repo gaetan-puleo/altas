@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bit-exact verification of a single-file model.athena container against original safetensors.
+"""Bit-exact verification of a single-file model.altas container against original safetensors.
 
 Samples: dense/MTP/engram tensors, packed Engram E8M0 scales (incl. exception rows), and
 repacked experts from both ranks (weights + decoded scales, incl. layer-38 outliers).
@@ -24,13 +24,13 @@ def read_header(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", required=True, help="original safetensors checkpoint")
-    ap.add_argument("--container", required=True, help="model.athena")
+    ap.add_argument("--container", required=True, help="model.altas")
     ap.add_argument("--sample-experts", type=int, default=12)
     a = ap.parse_args()
     weights = os.path.abspath(a.weights)
     path = os.path.abspath(a.container)
     hdr, data_start = read_header(path)
-    assert hdr.get("format") == "athena-pack" and int(hdr.get("version", 0)) == 1
+    assert hdr.get("format") in ("altas-pack", "athena-pack") and int(hdr.get("version", 0)) == 1
     wmap = json.load(open(os.path.join(weights, "model.safetensors.index.json")))["weight_map"]
     cf = open(path, "rb")
 
@@ -140,7 +140,7 @@ def main():
             if not os.path.isfile(rp):
                 continue
             rh, rh_hl = read_header(rp)
-            if (rh.get("format") != "athena-experts" or int(rh.get("version", 0)) != 1 or
+            if (rh.get("format") not in ("altas-experts", "athena-experts") or int(rh.get("version", 0)) != 1 or
                     int(rh.get("rank", -1)) != r or rh.get("layout") != exp.get("layout") or
                     int(rh.get("weights_bytes", -1)) != wb or int(rh.get("slot_bytes", -1)) != sb):
                 raise SystemExit(f"bad split expert header {rp}")

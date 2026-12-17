@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Pack the complete DeepSeek-V4.1-Flash model into ONE optimized ATHENA container file.
+"""Pack the complete DeepSeek-V4.1-Flash model into ONE optimized ALTAS container file.
 
 Input is the original safetensors checkpoint directory (READ-ONLY). Output is a single file:
-  <out>/model.athena    (or exact --out file path)
+  <out>/model.altas    (or exact --out file path)
 
 Layout (absolute offsets recorded in an 8 MiB JSON header at file start, 4 KiB aligned data):
   - all non-main-expert tensors copied byte-for-byte in source order (dense, BF16, MTP, engram weights)
@@ -13,10 +13,10 @@ The raw engram scale tensors are omitted (replaced by the packed 1-bit in-RAM re
 
 Usage:
   python tools/pack_single.py --weights /path/to/original-checkpoint \
-      --out /path/to/model.athena [--cold-r0-ratio 0.65] [--runtime-dir /path/to/run-dir]
+      --out /path/to/model.altas [--cold-r0-ratio 0.65] [--runtime-dir /path/to/run-dir]
 
 With --runtime-dir, a ready-to-run weights directory is created with small support files copied
-(config/tokenizer/pop maps) and model.athena symlinked to the single file.
+(config/tokenizer/pop maps) and model.altas symlinked to the single file.
 """
 import argparse, ctypes, errno, json, mmap, os, re, shutil, struct, sys, time
 import numpy as np
@@ -276,7 +276,7 @@ class PackWriter:
 
     def finalize(self, metadata):
         header = {
-            "format": "athena-pack",
+            "format": "altas-pack",
             "version": 1,
             "header_reserve": HEADER_RESERVE,
             "data_start": DATA_START,
@@ -311,12 +311,12 @@ class PackWriter:
 
 def create_runtime_dir(weights_src, out_file, runtime_dir):
     os.makedirs(runtime_dir, exist_ok=True)
-    link_p = os.path.join(runtime_dir, "model.athena")
+    link_p = os.path.join(runtime_dir, "model.altas")
     if os.path.lexists(link_p):
         os.remove(link_p)
     os.symlink(os.path.abspath(out_file), link_p)
     for name in os.listdir(weights_src):
-        if name.endswith(".safetensors") or name.startswith("model.safetensors.index") or name in ("repack", "repack_v2", "model.athena"):
+        if name.endswith(".safetensors") or name.startswith("model.safetensors.index") or name in ("repack", "repack_v2", "model.altas", "model.athena", "common.altas", "common.athena"):
             continue
         if name.startswith("slim-") or name.startswith("engram_scales"):
             continue
@@ -328,14 +328,14 @@ def create_runtime_dir(weights_src, out_file, runtime_dir):
             shutil.copytree(src, dst)
         else:
             shutil.copy2(src, dst)
-    print(f"[pack] runtime dir ready: {runtime_dir} (model.athena -> {out_file}, support files copied)", flush=True)
+    print(f"[pack] runtime dir ready: {runtime_dir} (model.altas -> {out_file}, support files copied)", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", required=True, help="original safetensors checkpoint (read-only)")
-    ap.add_argument("--out", required=True, help="output single container path, e.g. /path/model.athena")
-    ap.add_argument("--owners-map", default=os.environ.get("ATHENA_OWNERS_MAP", "ds41-pop.f32"))
+    ap.add_argument("--out", required=True, help="output single container path, e.g. /path/model.altas")
+    ap.add_argument("--owners-map", default=os.environ.get("ALTAS_OWNERS_MAP", "ds41-pop.f32"))
     ap.add_argument("--hot-frac", type=float, default=None)
     ap.add_argument("--hot-r0-ratio", type=float, default=None)
     ap.add_argument("--cold-r0-ratio", type=float, default=None)
@@ -345,10 +345,10 @@ def main():
     a = ap.parse_args()
     weights = os.path.abspath(a.weights)
     out_file = os.path.abspath(a.out)
-    os.environ["ATHENA_OWNERS_MAP"] = a.owners_map
-    if a.hot_frac is not None: os.environ["ATHENA_HOT_FRAC"] = str(a.hot_frac)
-    if a.hot_r0_ratio is not None: os.environ["ATHENA_HOT_R0_RATIO"] = str(a.hot_r0_ratio)
-    if a.cold_r0_ratio is not None: os.environ["ATHENA_COLD_R0_RATIO"] = str(a.cold_r0_ratio)
+    os.environ["ALTAS_OWNERS_MAP"] = a.owners_map
+    if a.hot_frac is not None: os.environ["ALTAS_HOT_FRAC"] = str(a.hot_frac)
+    if a.hot_r0_ratio is not None: os.environ["ALTAS_HOT_R0_RATIO"] = str(a.hot_r0_ratio)
+    if a.cold_r0_ratio is not None: os.environ["ALTAS_COLD_R0_RATIO"] = str(a.cold_r0_ratio)
     cfg = json.load(open(os.path.join(weights, "config.json")))
     t = cfg.get("text_config", cfg)
     n_layers, n_routed = int(t["num_hidden_layers"]), int(t["n_routed_experts"])
@@ -401,9 +401,9 @@ def main():
     meta = {
         "source_checkpoint": weights,
         "owners_map": a.owners_map,
-        "hot_frac": float(os.environ.get("ATHENA_HOT_FRAC", "0.80")),
-        "hot_r0_ratio": float(os.environ.get("ATHENA_HOT_R0_RATIO", "0.50")),
-        "cold_r0_ratio": float(os.environ.get("ATHENA_COLD_R0_RATIO", "0.50")),
+        "hot_frac": float(os.environ.get("ALTAS_HOT_FRAC", "0.80")),
+        "hot_r0_ratio": float(os.environ.get("ALTAS_HOT_R0_RATIO", "0.50")),
+        "cold_r0_ratio": float(os.environ.get("ALTAS_COLD_R0_RATIO", "0.50")),
         "n_layers": n_layers,
         "n_routed": n_routed,
         "engram_layers": engram_layers,

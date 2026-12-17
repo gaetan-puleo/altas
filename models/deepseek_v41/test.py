@@ -8,7 +8,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
-from athena_kfd import MEM_VRAM
+from altas_kfd import MEM_VRAM
 from model import DEFAULT_WEIGHTS, DeepSeekV41, open_gpu
 from tokenizer import Tokenizer
 

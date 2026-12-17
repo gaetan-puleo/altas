@@ -1,7 +1,7 @@
-# Prédiction, préchargement et cache des experts MoE pour Athena
+# Prédiction, préchargement et cache des experts MoE pour Altas
 
 **Date :** 17 décembre 2026  
-**Contexte :** Athena (`/path/to/dev/athena`), déploiement 2 × Strix Halo (`leader` + `peer`) de `DeepSeek-V4.1-Flash-1214`, architecture CED/CSA2/Engram/DSpark.  
+**Contexte :** Altas (`/path/to/dev/altas`), déploiement 2 × Strix Halo (`leader` + `peer`) de `DeepSeek-V4.1-Flash-1214`, architecture CED/CSA2/Engram/DSpark.  
 **Contrainte principale :** toutes les optimisations doivent rester **lossless** (pas de quantification approximative, pas de changement du routage, pas de substitution d'experts, DSpark vérifié exactement à `temperature=1.0`, `top_p=1.0`).
 
 ---
@@ -11,19 +11,19 @@
 1. **Prédire la couche suivante (`n+1`) est réaliste et peu coûteux.**
    - Le *router lens* (appliquer le routeur natif de la couche `L+1` à l'état caché de la couche `L`) est la méthode la plus simple et sans entraînement.
    - Littérature : ~83 % des experts de la couche suivante récupérés sans entraînement (77–89 % sur 6 modèles supplémentaires, arXiv:2612.13265).
-   - Mesure live sur DeepSeek-V4.1-Flash (Athena, décodage DSpark) : **r@6 = 0,724** (4,34 experts sur 6), top-1 prédit dans le top-6 réel **72,1 %** du temps, top-1 exact 59,0 %.
+   - Mesure live sur DeepSeek-V4.1-Flash (Altas, décodage DSpark) : **r@6 = 0,724** (4,34 experts sur 6), top-1 prédit dans le top-6 réel **72,1 %** du temps, top-1 exact 59,0 %.
    - La précision dépend fortement de la couche : faible au début et autour de L15–L16 (~0,40–0,51), forte en profondeur (~0,86–0,90 pour L29–L35, 0,78 en L39) → **préchargement ciblé par couche** obligatoire.
 2. **Au-delà de `n+1`, ne pas prédire le pas exact trop loin.**
    - Plafond de prédictibilité : médiane ~0,90 à 1 token, ~0,18 à 64 tokens ; mémoire de routage 6,9–15,5 pas.
    - La prédiction d'un expert *dans une fenêtre de 16–64 tokens* reste très fiable (plafond 0,89–0,96) et correspond exactement au besoin d'un cache/éviction.
-3. **Le plus gros gain restant sur Athena est probablement l'éviction/admission, pas le prefetch profond.**
+3. **Le plus gros gain restant sur Altas est probablement l'éviction/admission, pas le prefetch profond.**
    - Sur notre trace, la carte `ds41-pop-eu.f32` donne 2471 misses hors-ligne vs 3607 pour l'ancienne carte `ds41-pop-fr-en-multicode.f32` (−31,5 %), et le cache eu a été validé en live.
    - En conversation longue (12 tours, 256 tokens/tour), le cache plein réintroduit **47–79 rereads/tour** et 4–12 `pf_rereads/tour`.
    - Le papier arXiv:2611.15842 montre qu'une éviction **farthest-future** (sans changer le routage) fait **2,1× moins de copies que LRU**, à qualité identique, et que **16 tokens de lookahead récupèrent 96 %** de cette réduction (les compteurs du passé seulement 27 %).
 4. **Les fenêtres de calcul sont courtes par rapport aux lectures SSD.**
-   - Expert Athena : 17,93 Mo (MXFP4), bande passante SSD locale ~2,2 GB/s → ~8 ms/expert.
+   - Expert Altas : 17,93 Mo (MXFP4), bande passante SSD locale ~2,2 GB/s → ~8 ms/expert.
    - SSD-LLaMA (arXiv:2609.18110) confirme qu'en général seule une faible fraction (~5 % pour GLM5.2) du temps de transfert SSD est masquable derrière le calcul : **réduire les lectures** (préchargement, admission, éviction) est plus rentable que le prefetch profond.
-5. **DSpark est un levier spécifique Athena.**
+5. **DSpark est un levier spécifique Altas.**
    - Le drafter DSpark fournit 5 positions de draft en parallèle + une **confidence head** par position (arXiv:2607.05147).
    - Pistes lossless : utiliser la confidence/prefix survival pour choisir la longueur de vérification `K` (SpecPilot) et le budget de prefetch, et utiliser les hidden states du draft pour prédire les experts cibles du bloc de vérification (style SP-MoE), sans modifier la vérification exacte.
 6. **Systèmes 2 machines / Thunderbolt / NVMe.**
@@ -39,18 +39,18 @@
 
 ---
 
-## 2. État actuel d'Athena et contraintes
+## 2. État actuel d'Altas et contraintes
 
 ### 2.1 Matériel et modèle
 
 - **2 machines** : `leader` (leader, `<ip>`) + `peer` (peer, `<ip>`).
 - Lien : `thunderbolt0` (`<ip>/24`) ; seul `thunderbolt0` est UP ; `thunderbolt1` DOWN.
 - Transport actif : **TCP** (`--transport tcp`) ; 20–60 Ko échangés en ~33–90 µs ; gros transferts ~2,1 GB/s (vs ~0,3 ms de relais USB4).
-- RAM physique = limite dure du cache : GTT ~123 GB / 133,14 GB quand cache ~6016 ; `MemAvailable` ~5–6 GB sans poids SP, ~1,4 GB avec poids SP cachés ; `ATHENA_MIN_FREE_GB=5.5`.
+- RAM physique = limite dure du cache : GTT ~123 GB / 133,14 GB quand cache ~6016 ; `MemAvailable` ~5–6 GB sans poids SP, ~1,4 GB avec poids SP cachés ; `ALTAS_MIN_FREE_GB=5.5`.
 - Modèle : **DeepSeek-V4.1-Flash-1214**, 40 couches, hidden 5120, **384 experts routés**, top-6 + 1 shared expert, `moe_inter=2304`, `scoring_func=sqrtsoftplus`, `topk_method=noaux_tc`, `routed_scaling_factor=1.5`, `norm_topk_prob=true`.
 - Experts : ~15 360 au total ; ~17,93 Mo/expert (MXFP4) ; cache max ~6016 experts/rang (`--cache-gb 106`) ; préchargement 5482 experts/rang (`--preload-gb 96`).
-- Split strict : `common.athena` (~216,4 GB) + `experts_rank0.bin` (~144,75 GB, 8113 records) / `experts_rank1.bin` (~129,3 GB, 7247 records), `_strict_owners=True`.
-- Engram : accès centralisé sur rang 0 en mode 2 machines, lignes transférées au pair (bit-exact) ; cache de lignes désactivé par défaut (`ATHENA_ENGRAM_ROW_CACHE=0`, opt-in).
+- Split strict : `common.altas` (~216,4 GB) + `experts_rank0.bin` (~144,75 GB, 8113 records) / `experts_rank1.bin` (~129,3 GB, 7247 records), `_strict_owners=True`.
+- Engram : accès centralisé sur rang 0 en mode 2 machines, lignes transférées au pair (bit-exact) ; cache de lignes désactivé par défaut (`ALTAS_ENGRAM_ROW_CACHE=0`, opt-in).
 - DSpark activé (`--dspark --max-batch 4`).
 
 ### 2.2 Configuration de service active
@@ -58,15 +58,15 @@
 `/path/to/llama-swap.yaml` (service `deepseek-v4.1-flash-1214:off`) :
 
 ```yaml
-env ATHENA_PRELOAD_MAP=ds41-pop-eu.f32 ATHENA_PREFILL_ADMIT=512 \
-    ATHENA_COLD_R0_RATIO=0.65 ATHENA_MIN_FREE_GB=5.5
+env ALTAS_PRELOAD_MAP=ds41-pop-eu.f32 ALTAS_PREFILL_ADMIT=512 \
+    ALTAS_COLD_R0_RATIO=0.65 ALTAS_MIN_FREE_GB=5.5
 --host 127.0.0.1 --port ${PORT}
 --two-machines --peer <ip> --transport tcp
 --dspark --max-batch 4 --cache-gb 106 --preload-gb 96
 --weights /path/to/models/DeepSeek-V4.1-Flash-1214-split/run
 ```
 
-- `ATHENA_TRACE_DIR` retiré après collecte ; `ATHENA_PRED_PROBE` retiré après le sondage router-lens.
+- `ALTAS_TRACE_DIR` retiré après collecte ; `ALTAS_PRED_PROBE` retiré après le sondage router-lens.
 - Dernier état sain vérifié : `/health` `status=ok`, DSpark actif, `rereads=0`, cache 5627/6053 après une petite requête.
 - URL OpenAI-compatible : `http://<ip>:8080/v1`.
 
@@ -80,21 +80,21 @@ env ATHENA_PRELOAD_MAP=ds41-pop-eu.f32 ATHENA_PREFILL_ADMIT=512 \
 
 ---
 
-## 3. Travaux et mesures déjà réalisés sur Athena
+## 3. Travaux et mesures déjà réalisés sur Altas
 
 ### 3.1 Commits clés
 
 | Commit | Contenu |
 |---|---|
-| `0e577d9` | Engram rang 0-shared row fetch, lookups batchés/dédupliqués, 64 workers, `ATHENA_PRELOAD_MAP`, stats `/health` |
-| `5094d4f` | Prefill batché de continuation sur préfixe caché (`CMD_PREFILL_CONT`, `continue_native_prefill()`, N≤64, `ATHENA_PREFILL_CONT_MAX`), timings réels SpecPilot, stats `/health` |
+| `0e577d9` | Engram rang 0-shared row fetch, lookups batchés/dédupliqués, 64 workers, `ALTAS_PRELOAD_MAP`, stats `/health` |
+| `5094d4f` | Prefill batché de continuation sur préfixe caché (`CMD_PREFILL_CONT`, `continue_native_prefill()`, N≤64, `ALTAS_PREFILL_CONT_MAX`), timings réels SpecPilot, stats `/health` |
 | `a61a461` | Admission prédictive des experts au prefill, éviction LFU-LRU échantillonnée, compteurs read/reuse, timers `gpu_wait/net` |
-| `844198e` | Trace d'accès experts gatée par env (`ATHENA_TRACE_DIR`), off par défaut |
-| `49a2c58` | Sonde de prédiction `n+1` (router lens vs gate-in) dans `VerifyRunner`, gatée par `ATHENA_PRED_PROBE`, off par défaut |
+| `844198e` | Trace d'accès experts gatée par env (`ALTAS_TRACE_DIR`), off par défaut |
+| `49a2c58` | Sonde de prédiction `n+1` (router lens vs gate-in) dans `VerifyRunner`, gatée par `ALTAS_PRED_PROBE`, off par défaut |
 
 ### 3.2 Trace d'accès experts et simulations hors-ligne
 
-Fichiers : `/tmp/trace_local/rank0.jsonl` et `rank1.jsonl` (collectés avec `ATHENA_TRACE_DIR=/tmp/trace`, ~20 500 événements par nœud, 40 couches, 384 experts, top-6). Scripts : `/tmp/sim_cache.py`, `/tmp/sim2.py`, `/tmp/sim3.py`, `/tmp/test_maps.py`, `/tmp/test_maps2.py`.
+Fichiers : `/tmp/trace_local/rank0.jsonl` et `rank1.jsonl` (collectés avec `ALTAS_TRACE_DIR=/tmp/trace`, ~20 500 événements par nœud, 40 couches, 384 experts, top-6). Scripts : `/tmp/sim_cache.py`, `/tmp/sim2.py`, `/tmp/sim3.py`, `/tmp/test_maps.py`, `/tmp/test_maps2.py`.
 
 #### 3.2.1 Comparaison des cartes de préchargement
 
@@ -125,7 +125,7 @@ Sur la trace avec prompt long (prefill SP) :
 - rank0 : 276 experts froids admis, **108 réutilisés plus tard (39 %)** ;
 - rank1 : 159 admis, **55 réutilisés (35 %)** ;
 - taux de réutilisation par nombre de tokens du prompt : 31 % pour `count=1` → **74 % pour `count≥5`**.
-→ Justifie `ATHENA_PREFILL_ADMIT=512` et le classement par comptage de tokens, mais suggère aussi de tester une admission guidée par fenêtre/prédiction.
+→ Justifie `ALTAS_PREFILL_ADMIT=512` et le classement par comptage de tokens, mais suggère aussi de tester une admission guidée par fenêtre/prédiction.
 
 #### 3.2.4 Prédiction par tables expert→expert (test ST-MoE sur notre trace)
 
@@ -181,7 +181,7 @@ Notre trace ne contient que les experts possédés par chaque rang ; split tempo
 
 ### 3.4 Sonde router-lens `n+1` (commit `49a2c58`)
 
-Implémentation : dans `models/deepseek_v41/verify.py`, classe `VerifyRunner`, activée par `ATHENA_PRED_PROBE=1` (off par défaut). À chaque couche `L`, après le calcul du routage réel de la couche `L` :
+Implémentation : dans `models/deepseek_v41/verify.py`, classe `VerifyRunner`, activée par `ALTAS_PRED_PROBE=1` (off par défaut). À chaque couche `L`, après le calcul du routage réel de la couche `L` :
 
 1. **Router lens** : `RMSNorm_{ffn_norm, L+1}(x_L)` → `W_gate_{L+1}` → scoring natif `sqrt(softplus) + bias` via `k_router_top6_batch` (le tout sur `x = pré-FFN residual` de la couche `L`).
 2. **Gate-in (FATE)** : `xn_L` (entrée normalisée du routeur courant) passée directement dans `W_gate_{L+1}` → `k_router_top6_batch`.
@@ -218,7 +218,7 @@ Aucun effet sur le routage/outputs : la sonde lit seulement les tenseurs et comp
 | 13 | 0,75/0,74 | 26 | 0,72/0,72 | 39 | 0,78/0,78 |
 
 - Profil conforme à la littérature : couches précoces plus difficiles, creux autour de L15–L16, couches profondes très prédictibles.
-- Le service a ensuite été remis avec `ATHENA_PRED_PROBE` retiré, relancé proprement, `/health` OK (`rereads=0`).
+- Le service a ensuite été remis avec `ALTAS_PRED_PROBE` retiré, relancé proprement, `/health` OK (`rereads=0`).
 - Le code de la sonde reste dans le repo (off par défaut) pour collecter d'autres régimes (préfill, multi-slot, etc. — actuellement seule la voie `VerifyRunner` est instrumentée).
 
 ### 3.5 Campagne de tests live et optimisations validées (17 déc. 2026)
@@ -229,7 +229,7 @@ Aucun effet sur le routage/outputs : la sonde lit seulement les tenseurs et comp
 - NVMe `O_DIRECT` 18 MB aléatoire mesuré sur ce cluster : `leader` (`YMTC PC41Q-2TB-B`) = **`3,76 ms` (`4,71 GB/s`)** à QD=1 (QD=2/4/8 plus lents : `4,09–4,33 ms`) ; `peer` (`KINGSTON OM8TAP42048K1-A00`) = **`4,66 ms` (`3,79 GB/s`)** à QD=1 (QD=2/4/8 : `5,10–5,27 ms`). Total NVMe cumulé = `8,50 GB/s`.
 
 #### 3.5.2 Tests réfutants sur la prédiction froide (paradoxe du taux de base à 99,5 % de hit RAM)
-Mesures live (`ATHENA_PRED_PROBE=1`, `temp=1.0`, `top_p=1.0`) sur les experts **froids propres au rang uniquement (`not in exp_cache`)** :
+Mesures live (`ALTAS_PRED_PROBE=1`, `temp=1.0`, `top_p=1.0`) sur les experts **froids propres au rang uniquement (`not in exp_cache`)** :
 
 | Méthode testée | Précision froide | Rappel froid | Verdict |
 |---|---:|---:|---|
@@ -262,15 +262,15 @@ Mesures live (`ATHENA_PRED_PROBE=1`, `temp=1.0`, `top_p=1.0`) sur les experts **
 
 #### 3.5.5 Mode rapide opt-in (lossy, désactivé par défaut — flags explicites)
 Strictement derrière des variables d'environnement (toutes à `0` / `1.0` par défaut, zéro impact sur la voie exacte) :
-- `ATHENA_FAST_COLD_SKIP=1` (+ `ATHENA_FAST_COLD_MAX_W=2.0`, `ATHENA_FAST_COLD_MIN_HITS=0`, `ATHENA_FAST_COLD_RENORM=1`, `ATHENA_FAST_COLD_BG=1`) : saute les experts froids hors-RAM pendant le decode avec renormalisation locale des poids et préchauffage asynchrone en arrière-plan (`BG=1`).
-- `ATHENA_FAST_SPEC_BOOST` (défaut `1.0` = Leviathan exact) + `ATHENA_DSPARK_PCUM` (défaut `0.12`) : boost optionnel d'acceptation spéculative restreint aux tokens plausibles du modèle cible (`p_d >= 0.05` et `p_d >= 0.25 * p_max`).
+- `ALTAS_FAST_COLD_SKIP=1` (+ `ALTAS_FAST_COLD_MAX_W=2.0`, `ALTAS_FAST_COLD_MIN_HITS=0`, `ALTAS_FAST_COLD_RENORM=1`, `ALTAS_FAST_COLD_BG=1`) : saute les experts froids hors-RAM pendant le decode avec renormalisation locale des poids et préchauffage asynchrone en arrière-plan (`BG=1`).
+- `ALTAS_FAST_SPEC_BOOST` (défaut `1.0` = Leviathan exact) + `ALTAS_DSPARK_PCUM` (défaut `0.12`) : boost optionnel d'acceptation spéculative restreint aux tokens plausibles du modèle cible (`p_d >= 0.05` et `p_d >= 0.25 * p_max`).
 
 Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distinctes) :
 
 | Profil | Flags | Decode global | Tour 1 (froid) | Lectures NVMe (6 tours) | Qualité observée |
 |---|---|---:|---:|---:|---|
 | **Lossless exact (défaut)** | *(aucun)* | `20,78 tok/s` | `17,09 tok/s` | ~46 GB | 100 % bit-exact |
-| **Fast A (cold-skip + BG, DSpark exact)** | `ATHENA_FAST_COLD_SKIP=1 MIN_HITS=0 BG=1` | **`24,90 tok/s`** | **`26,27 tok/s` (+54 %)** | `47,7 GB` (0 stall decode) | Français technique propre (289 skips T1 → 108 T6, BG réchauffe le cache) |
+| **Fast A (cold-skip + BG, DSpark exact)** | `ALTAS_FAST_COLD_SKIP=1 MIN_HITS=0 BG=1` | **`24,90 tok/s`** | **`26,27 tok/s` (+54 %)** | `47,7 GB` (0 stall decode) | Français technique propre (289 skips T1 → 108 T6, BG réchauffe le cache) |
 | **Fast B (0 read decode + boost 1.8)** | `... BG=0 SPEC_BOOST=1.8 PCUM=0.05` | **`28,57 tok/s`** (pics `31,99`) | **`30,09 tok/s` (+76 %)** | **`16,7 GB` (−64 %)** | Coquilles orthographiques observées sans le garde-fou `p_d >= 0.25*p_max` (garde-fou ajouté ensuite) |
 
 #### 3.5.6 Top-1 Teacher-Forcing (lossy vs exact, 192 positions à froid, `T=0.0` direct `:10001`)
@@ -285,10 +285,10 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
 
 #### 3.5.7 Dernière passe lossless (`gr_attn_full`, `dspark k_cap`, `cache=108/preload=106`, `pcum=0.08`)
 - **Attention PM4 fusionnée (`gr_attn_full` dans `verify.py` via `k_rope_multi`)** : `attn` CPU **`2,5 ms → 0,60 ms`** (`−1,9 ms/step`, 100 % bit-exact : `191/192` Top-1, `64/64` préfixe identique). `BOTH_WARM wall` : `K=2` **`68,6 → 58,2 ms`**, `K=3` **`78,7 → 65,9 ms`**, `K=4` **`81,7 → 77,0 ms`**.
-- **Test A/B `ATHENA_STRIPE_MIN`** (`8192` 2-rail vs `65536` 1-rail) : 2 rails légèrement meilleurs (`29,53` vs `28,98 tok/s` greedy) → défaut `8192` conservé.
+- **Test A/B `ALTAS_STRIPE_MIN`** (`8192` 2-rail vs `65536` 1-rail) : 2 rails légèrement meilleurs (`29,53` vs `28,98 tok/s` greedy) → défaut `8192` conservé.
 - **DSpark `k_cap`** réduit de `256 → max(64, top_k)` (4× moins d'octets USB4 par position de draft).
-- **`--cache-gb 108 --preload-gb 106` + `ATHENA_MIN_FREE_GB=3.5` testé puis revenu à `--cache-gb 106 --preload-gb 104` + `ATHENA_MIN_FREE_GB=5.5`** : `108/3.5` ne laissait que ~900 Mo de RAM `free` sous les lectures buffered Engram (déclenchant des stalls `kswapd` de 20–60 ms sur `t_draft`) ; à `106/104` + `MIN_FREE=5.5` (`6 016` experts/rang, `MemAvailable` `5,7 / 6,0 Go`), `t_draft` reste stable à `~7,9 ms`, `t_ver[2] = 72,7 ms`, `rereads = 0`.
-- **`ATHENA_DSPARK_PCUM=0.08`** conservé (laisse `SpecPilot` évaluer `K=3..6` plus librement tout en restant 100 % lossless).
+- **`--cache-gb 108 --preload-gb 106` + `ALTAS_MIN_FREE_GB=3.5` testé puis revenu à `--cache-gb 106 --preload-gb 104` + `ALTAS_MIN_FREE_GB=5.5`** : `108/3.5` ne laissait que ~900 Mo de RAM `free` sous les lectures buffered Engram (déclenchant des stalls `kswapd` de 20–60 ms sur `t_draft`) ; à `106/104` + `MIN_FREE=5.5` (`6 016` experts/rang, `MemAvailable` `5,7 / 6,0 Go`), `t_draft` reste stable à `~7,9 ms`, `t_ver[2] = 72,7 ms`, `rereads = 0`.
+- **`ALTAS_DSPARK_PCUM=0.08`** conservé (laisse `SpecPilot` évaluer `K=3..6` plus librement tout en restant 100 % lossless).
 
 #### 3.5.8 Optimisation DSpark (`dspark.py`, `batch.py`, `verify.py`, `model.py` — 100 % lossless)
 - Attention PM4 fusionnée en 1 graphe `gr_attn` sur les 3 couches DSpark (`k_rope_multi` + `k_copy_slot_batch` remplaçant 30 launches Python), `_noise_h0` précalculé et `self.idxs` mis en cache (`init` : `0,54 → 0,09 ms`).
@@ -300,16 +300,16 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
 - **`k_head_i4_t5` saturé (`head_asm.py`)** : diagnostic `noarith` (`747 µs`, `222 GB/s`) prouvant que `k_head_i4_t5` (`1 074 µs`, `154 GB/s`) était borné par les 200 `gload(128)` L0 de `xv` et 896 VALU/step → réécriture `v_dot2_f32_f16` + LUT 1 Ko LDS `f16x2` + staging LDS 2,5 Ko partagé entre les 4 waves + double-buffering poids (`95 VGPRs` ≤ 96) → **`1 074 µs → 765 µs`** (`216,7 GB/s`, à **2,4 %** de la borne `loads-only`).
 - **`k_top_filter_batch` & `k_argmax_batch` vectorisés `4× gload(128)` (`head_asm.py`)** : `112 µs → 30–50 µs` et `91 µs → 49 µs` (100 % bit-exact, accélère à la fois DSpark et `verify_sample_speculative`).
 - **PM4 graphs `feed_main_k(K=1..6)` + `exchange_raw` `f32/i32` (`k_cap=64`, `512 B` vs `4 096 B` `exchange_bytes`) + coupe précoce `SpecPilot` en lockstep dans `draft()`** : `0,0 %` de drafts gaspillés (`321/321`), `mk` `1,10 → 0,54 ms`, `feed` `0,27 → 0,10 ms` (`sync=False`), **`t_draft` `7,95 → 5,31 ms`**.
-- **`SpecPilot v2` `q_tok`-aware (5 buckets `<0,22 / 0,42 / 0,65 / 0,85`)** : à `T>0`, `eff_conf = sqrt(conf * q_tok)` sépare les tirages de queue (`q_tok < 0,15` : `17–23 %` acc → coupés avant `verify`, `−40 %` de misses SSD inutiles sur `T=1.0` warm) des tirages confiants (`q_tok ≥ 0,70` : `84–93 %` acc) et débloque les chaînes profondes `K=5, 6` (`4,48–5,29 tok/step`). A/B `ATHENA_DSPARK_HEAD=i6` vs `i4` : `i6` gagne ~1 % d'acceptation mais coûte `+0,9 ms/step` → `i4` conservé par défaut (`i6` opt-in).
+- **`SpecPilot v2` `q_tok`-aware (5 buckets `<0,22 / 0,42 / 0,65 / 0,85`)** : à `T>0`, `eff_conf = sqrt(conf * q_tok)` sépare les tirages de queue (`q_tok < 0,15` : `17–23 %` acc → coupés avant `verify`, `−40 %` de misses SSD inutiles sur `T=1.0` warm) des tirages confiants (`q_tok ≥ 0,70` : `84–93 %` acc) et débloque les chaînes profondes `K=5, 6` (`4,48–5,29 tok/step`). A/B `ALTAS_DSPARK_HEAD=i6` vs `i4` : `i6` gagne ~1 % d'acceptation mais coûte `+0,9 ms/step` → `i4` conservé par défaut (`i6` opt-in).
 - **Multi-expert `k_p8_5120_t{2..4}_me` / `k_p8_2304_t{2..4}_me` + compresseur batché `k_bf16_gemv_t{K}` dans `verify.py` & `dspark.py`** : remplace 18–36 lancements/couche par 1 dispatch/taille (`moe` `7,9 → 6,0 ms`, `attn` `1,55 → 1,0 ms`, `comp_idx` `1,45 → 0,90 ms` à `K=6`) + correctif `fused_attn=False` pour le batching concurrent `B ≥ 2` dans `batch.py`.
 - **Résultats unprofiled (100 % lossless, `191/192` TF Top-1)** :
   - Python Dijkstra chaud (`T=0.0`, 117 tok) : **`39,42 → 47,13 tok/s`** (`2,48 s`, reproductible `47,13 / 47,11`).
   - Suite 3 domaines (`fr_prose` + `py_code` + `physics`) : chaud `T=0.0` **`32,06 tok/s`** (`t_draft = 5,40 ms`), froid `T=1.0` **`20,18 tok/s`**, `B=2` concurrent validé.
   - Note `tbrelay` : `/dev/tbstream{0,1}` sont `root:root 0600` (`NO_SUDO`), et le profil `verify` a montré que `net` (80 all-reduces USB4) ne coûte que `11,1–13,4 ms/step` (`~139–167 µs`/AR). Note tree drafting 2 branches : rejeté par le modèle de coût MoE (`+12,7 ms`/ligne exige `p(top-2) > 0,39`).
 
-#### 3.5.10 Fastpaths C (`athena_fast.c`) + GPU Engram Gate + Exact 6-bit Greedy Head (commits `55 tok/s` push — 100 % lossless)
-- **`athena_fast.c` (`build/libathena_fast.so`, `gcc -O3 -march=native`)** :
-  - `c_exchange_raw` : échange full-duplex 1 ou 2 rails **sans GIL et sans exceptions Python `BlockingIOError`** avec polling entrelacé des 2 câbles USB4 (`athena_dist.py`).
+#### 3.5.10 Fastpaths C (`altas_fast.c`) + GPU Engram Gate + Exact 6-bit Greedy Head (commits `55 tok/s` push — 100 % lossless)
+- **`altas_fast.c` (`build/libaltas_fast.so`, `gcc -O3 -march=native`)** :
+  - `c_exchange_raw` : échange full-duplex 1 ou 2 rails **sans GIL et sans exceptions Python `BlockingIOError`** avec polling entrelacé des 2 câbles USB4 (`altas_dist.py`).
   - `c_verify_moe_fast` : assignation balancée + packing pointeurs `me_*`/`p8_*` + émission directe des paquets PM4 KFD dans le ring buffer pour tous les experts chauds (`~1,5 µs/couche`, `0,06 ms` sur 40 couches vs `6,0 ms` Python — **100 % caché derrière `gr3_sh`**, fallback Python transparent dès qu'un expert est froid ou non touché).
   - `c_dspark_route_and_moe` : routage `sqrt(softplus)` top-3 + packing + émission PM4 directe des 3 couches DSpark (`t_draft` : **`5,40 → 4,92–5,32 ms`**).
   - `c_engram_deq_f32` & `c_engram_unpack_bf16_pair` + **`k_engram_gate_batch` sur GPU** + `exchange_raw` (zéro lecture/écriture CPU de `h0` depuis GTT) + tranches ring zéro-allocation `w_ixs`.
@@ -320,7 +320,7 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
   - Suite 3 domaines `T=1.0` : froid **`20,90 tok/s`** (`t_draft = 4,92 ms`), chaud **`25,98 tok/s`** (même avec 464 misses) ; `eval_top1_local.py` free-run **`32,02 tok/s`** moy. (`py_code` **`39,61 tok/s`** avec misses).
 
 #### 3.5.11 Transport direct `--transport tbstream` (`/dev/tbstream{0,1}` sans `tbrelay`) & audit du plafond matériel (100 % lossless)
-- **Accès direct `/dev/tbstream{0,1}` (`athena_fast.c`, `athena_dist.py`, `server.py`, `model.py`, `tests/test_dist.py`)** :
+- **Accès direct `/dev/tbstream{0,1}` (`altas_fast.c`, `altas_dist.py`, `server.py`, `model.py`, `tests/test_dist.py`)** :
   - `c_tbstream_exchange` (chunking lockstep `128 KiB/rail` pour ne jamais saturer le ring RX 1 MiB sur les all-reduces de préfill), `_RawCharFD` (lecture/écriture zéro-copie via `np.frombuffer` supportant les `memoryview` read-only Engram), `TBSTREAM_STRIPE_MIN=256`, `busy_poll=1`, `throttling=0`, `root:<user> 0660`, persisté dans `/usr/local/sbin/usb4stream-rails.sh` sur `leader` et `peer` (backup `.bak` conservé, `tbrelay` désactivé).
   - Microbench `tests/test_dist.py --transport tbstream` : `10 KB BF16` **`29 µs`**, `20 KB F32` **`30 µs`**, `256 KB` **`179 µs`** (`1,46 GB/s`/dir), `4 MB` **`1,995 ms`** (`2,10 GB/s`/dir = `4,20 GB/s` full-duplex), **`0 %` CPU idle** sur les deux nœuds (`vmstat`).
 - **Résultats unprofiled (100 % bit-exact `191/192` TF Top-1, `64/64` exact prefix)** :
@@ -329,14 +329,14 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
   - Suite 3 domaines `bench_ds_ab.py` (`T=1.0`) : froid **`21,08 tok/s`** (`t_draft = 4,77 ms`), chaud **`27,03 tok/s`** (`t_draft = 4,72 ms`, vs `25,98` sous `usb4`) ; `T=0.0` : froid **`17,58`**, chaud **`29,69 tok/s`** ; `eval_top1_local.py` free-run **`33,45 tok/s`** moy. (`py_code` **`41,62 tok/s`**).
 - **Profil exact `verify(K=6)` (`83–85 ms`) & test réfutant sur la réplication d'experts chauds** :
   - Décomposition mesurée à 0 miss : `gpu_ar2` (MoE + shared FFN) **`46,5 ms`** vs **`46,0 ms` de plafond théorique LPDDR5X (`208,5 / 212 GB/s`, 98,3 % de saturation matérielle !)** ; `gpu_ar1` (40 couches attention) **`19,4 ms`** (`151 GB/s` effectif) ; `ffn_sh` (`gr3_gate`) **`3,1 ms`** ; `net_ar1` **`2,2–2,7 ms`** ; `net_ar2` **`6,4–7,4 ms`** (`1,1 ms` filaire + asymétrie MoE strict-owner) ; `engram` **`1,9–2,3 ms`** ; `head` **`1,5–1,8 ms`**.
-  - Test réfutant `ATHENA_REPLICA_TOP_K=12` (réplication top-12/couche = 4,2 GiB/rang pour équilibrer `net_ar2`) : **rejeté** — fait tomber la parité Top-1 (`191/192 → 188/192`, changement d'ordre de réduction BF16 entre rangs) et augmente les misses de `+21 % à +122 %` sur les 3 domaines (`T=1.0` chaud `27,03 → 24,33 tok/s`, `eval_top1` `33,45 → 28,80 tok/s`). La partition stricte disjointe (`100 %` des `208 GiB` dédiés à des experts uniques) reste strictement optimale.
+  - Test réfutant `ALTAS_REPLICA_TOP_K=12` (réplication top-12/couche = 4,2 GiB/rang pour équilibrer `net_ar2`) : **rejeté** — fait tomber la parité Top-1 (`191/192 → 188/192`, changement d'ordre de réduction BF16 entre rangs) et augmente les misses de `+21 % à +122 %` sur les 3 domaines (`T=1.0` chaud `27,03 → 24,33 tok/s`, `eval_top1` `33,45 → 28,80 tok/s`). La partition stricte disjointe (`100 %` des `208 GiB` dédiés à des experts uniques) reste strictement optimale.
 
 #### 3.5.12 Scaling multi-slots (`B = 1..64`), Leviathan Batched DSpark `T > 0`, Anti-Thrash 2-Hit Ghost, Prefill Packé & Fastpaths C (100 % lossless)
-- **Optimisations déployées (`athena_fast.c`, `athena_serve.py`, `server.py`, `models/deepseek_v41/{model,batch,dspark}.py`)** :
+- **Optimisations déployées (`altas_fast.c`, `altas_serve.py`, `server.py`, `models/deepseek_v41/{model,batch,dspark}.py`)** :
   - **2-Hit Ghost Anti-Thrash (`_cold_seen` + `_get_pf_tmp_slots(32)` dans `model.py`)** : les experts froids de faible multiplicité (`cnt <= 1..3` selon `N`) passent en streaming par le ring scratch 32 slots à la 1re vue et ne sont promus dans `exp_cache` qu'à la 2e vue — supprime le thrashing Belady (`97 %` de rereads à `B = 64` mixte) et protège le cache chaud single-slot (`B = 1 T = 1.0` post-`B=64` : **`16,9 → 38,0 tok/s`**, TTFT `4×` plus rapide).
-  - **Hit-First Split-Launch MoE + `c_medium_moe_prep` / `c_medium_moe_pack_wave` (`athena_fast.c`, `batch.py`)** + invalidation `GL2/GLK` (`self.gpu._open = False` dans `_fetch_experts_wait`) : recouvre les lectures NVMe derrière le calcul GPU des experts hits sur `B = 7..64`, Batched DSpark et `continue_native_prefill` (`B = 1`), et remplace les 20 listes Python de packing par du C.
+  - **Hit-First Split-Launch MoE + `c_medium_moe_prep` / `c_medium_moe_pack_wave` (`altas_fast.c`, `batch.py`)** + invalidation `GL2/GLK` (`self.gpu._open = False` dans `_fetch_experts_wait`) : recouvre les lectures NVMe derrière le calcul GPU des experts hits sur `B = 7..64`, Batched DSpark et `continue_native_prefill` (`B = 1`), et remplace les 20 listes Python de packing par du C.
   - **Batched DSpark étendu** : glouton `T = 0.0` jusqu'à **`B = 32` (`dk = 1`, 64 lignes)** et **stochastique `T > 0` lossless Leviathan `p/q` (`B = 2..8`)** + `c_verify_moe_fast` / `gr_head_greedy` / GPU Engram dans `step_batch(B=2..6)` + sampling distribué batché `sample_tokens_batch` (1 seul `exchange_raw`) + compresseurs `ratio = 1` & `ratio = 2` batchés.
-  - **Prefill multi-requêtes packé (`CMD_SRV_PREFILL_PACK` dans `athena_serve.py`, `batch.py`, `model.py`)** : packe les requêtes en attente en micro-batches de 64 tokens (`B = 64` prefill `22,25 s → 13,77–14,21 s`, **`−36 %`**, `agg_wall` **`51,8 → 63,1 tok/s`** ; `B = 32` `11,77 s → 7,11–7,26 s`, **`−39 %`**, `agg_wall` **`43,0 → 57,2 tok/s`**).
+  - **Prefill multi-requêtes packé (`CMD_SRV_PREFILL_PACK` dans `altas_serve.py`, `batch.py`, `model.py`)** : packe les requêtes en attente en micro-batches de 64 tokens (`B = 64` prefill `22,25 s → 13,77–14,21 s`, **`−36 %`**, `agg_wall` **`51,8 → 63,1 tok/s`** ; `B = 32` `11,77 s → 7,11–7,26 s`, **`−39 %`**, `agg_wall` **`43,0 → 57,2 tok/s`**).
 - **Matrice `B = 1, 2, 4, 8, 12, 32, 64` (100 % lossless, `191/192` TF Top-1 à froid, `B = 1` Dijkstra chaud `55,52–55,79 tok/s`)** :
   - `code` `T = 0.0` (DSpark vs No-DSpark, `agg_dec` tok/s) : `B=1` **33,5** vs 16,3 (`2,06×`) | `B=2` **36,4** vs 24,6 | `B=4` **35,3** vs 24,1 | `B=8` **39,6** vs 35,2 | `B=12` **63,0** vs 41,9 (`1,50×`) | `B=32` **83,2–94,2** vs 67,5 | `B=64` **110–117,6** vs 93,9 (`63,1 tok/s` wall).
   - `code` `T = 1.0` (DSpark Leviathan vs No-DSpark) : `B=1` **38,0** vs 21,9 (`1,74×`) | `B=4` **37,8–42,1** vs 26,8 (`1,57×`) | `B=8` **50,7** vs 35,4 (`1,43×`) | `B=32` **76,6** vs 74,3 | `B=64` **84,1** vs 74,6 (`53,9 tok/s` wall).
@@ -345,17 +345,17 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
   - `mixed` (8 domaines distincts en parallèle, `B=32/64`) : **48,2 / 44,8 tok/s** (`T=0.0`) et **40,0 / 42,6 tok/s** (`T=1.0`) — illustrant directement la croissance du working set MoE inter-domaines (5 100–6 050 misses NVMe à `B = 64` mixte vs ~1 050–1 400 sur domaine homogène).
   - Profil `MD_PROF(N=34, 0 miss)` : `gpu_ar2 = 146,4 ms` pour 1 624 experts (`30,5 GB / 208,5 GB/s = 98,3 %` LPDDR5X) → plafond matériel réel sur 32 conversations distinctes = ~120–142 tok/s sans DSpark (~180–220 tok/s avec DSpark chaud à 0 miss).
 
-#### 3.5.13 Prefill Passes 3–4 (100 % lossless) : `k_wmma_mqa_bf16_32h`, FP8 128×128, split MoE mesuré & fix kernarg-slab `athena_kfd.py`
+#### 3.5.13 Prefill Passes 3–4 (100 % lossless) : `k_wmma_mqa_bf16_32h`, FP8 128×128, split MoE mesuré & fix kernarg-slab `altas_kfd.py`
 - **Microbenchmark isolé KFD sur gfx1151 (`leader` & `peer`)** :
   - **Attention MQA 2-KV (`M=1024, nh=64`)** : nouveau kernel 32 têtes/WG pré-déquantifié BF16 `k_wmma_mqa_bf16_32h` + `k_f32_to_bf16_rn` + `k_deq_fp4_512_bf16` (`wmma_asm.py`, 176 kernels HSACO, 0 scratch) — **`max_abs_diff = 0.000e+00` (`bit_identical=True`)**, **`9,43 → 5,76 ms/L` (`1,64×`)** sur DSA et **`4,57 → 1,60 ms/L` (`2,85×`)** sur L0/L1 SWA (`win=128`).
   - **GEMM FP8 dense (`M=1024`)** : `k_wmma_fp8_gemm` (128×128) atteint **28,4–28,7 TFLOP/s** (`wq_b 4,83 → 3,63 ms`, `wo_b 5,62 → 5,11 ms`) et `k_wmma_fp8_v2_grp4` reste **9–36 %** plus rapide que `v3_grp4` sur `wo_a` (`2,68 ms` à `M=1024, og=8`).
   - **MoE MXFP4 (`64` experts, `cnt=5..128`)** : dispatch optimal mesuré `cnt=5..16 → v3_me`, `cnt=17..64 → v2_me`, `cnt>=65 → v2`.
-  - **Multi-slot Packed Decoder (`prefill.py`)** : `batch_runner._ensure_medium()` avant `md_logits`, cache `dec_idxs_cache` pour `n_dec_ub > 1` (supprime ~40 000 itérations Python sur `C8/C16/C32`), garde monotone `_comp_bf_key`, recouvrement `gate_w` via `fence_g` (buffer `e_ha_bf` dédié pour `sh_w2`), et **fix critique `athena_kfd.py` (`self._fence_put`)** empêchant `g.wait(fence_g)` de réinitialiser `self._koff = 0` ou `submit()` de sauter un `RELEASE_MEM` après un `g._kick()` asynchrone.
+  - **Multi-slot Packed Decoder (`prefill.py`)** : `batch_runner._ensure_medium()` avant `md_logits`, cache `dec_idxs_cache` pour `n_dec_ub > 1` (supprime ~40 000 itérations Python sur `C8/C16/C32`), garde monotone `_comp_bf_key`, recouvrement `gate_w` via `fence_g` (buffer `e_ha_bf` dédié pour `sh_w2`), et **fix critique `altas_kfd.py` (`self._fence_put`)** empêchant `g.wait(fence_g)` de réinitialiser `self._koff = 0` ou `submit()` de sauter un `RELEASE_MEM` après un `g._kick()` asynchrone.
 - **Scores propres (zéro flag de profilage, `--cache-gb 100 --preload-gb 98`, `190/192` TF Top-1 à froid, 0 hang)** :
   - **Prefill single-slot (`C1`)** : `C1×264` **`237–257 tok/s`** (`1 026–1 116 ms`), `C1×596` **`527 tok/s`** (`1 131 ms`), `C1×1177` **`782 tok/s`** (`1 505 ms`), **`C1×2007 = 934,8 tok/s` (`2 147 ms`, +77 % vs 527 tok/s baseline)** (`938,3 tok/s` avec 48 misses sous `DPM=high`).
   - **Prefill multi-slot packé (`C4..C32`)** : **`C4×517 = 899,1–904,6 tok/s`** (`2 286–2 300 ms`, **+158 %** vs ~350), **`C8×268 = 783,1 tok/s`** (`2 738 ms`, **+213 %**), **`C16×102 = 539,1 tok/s`** (`3 027 ms`), **`C32×64 = 547,4–600,2 tok/s`** (`3 412–3 741 ms`, **+528–567 %** vs ~90).
   - **Decode (`B=1..64`)** : `B=64` glouton **`101,1 tok/s`** (`90,5 tok/s` e2e), `B=32` **`68,3 tok/s`**, `B=12` **`44,2 tok/s`**, `B=8` **`30,4 / 32,0 tok/s`** (`T=0.0 / 1.0`), `B=4` **`20,1 / 24,2 tok/s`** (`T=0.0 / 1.0`), `B=1` warm `27,8–44,2 tok/s` (selon prompt & misses) ; vérifié en prod `--cache-gb 106` : `t_ver[2..6] = 55,7 / 61,7 / 68,9 / 78,7 / 86,2 ms` (0 miss), `B=1` Dijkstra `51,52 tok/s` (`T=0.0`) et `43,40 tok/s` (`T=1.0`).
-  - **Batched DSpark `M = 192` (`B = 2..64` glouton `dk = 5` jusqu'à `B = 32` / `dk = 2` à `B = 64`, `B = 2..16` sampling `T > 0`)** : `athena_fast.c` (`slot_w[2048]`, chunking 64 lignes dans `c_medium_moe_pack_wave`, `N <= 320` dans `c_dspark_batch_moe`), `batch.py` (`M = 192`, grilles `gy64`/`gy128`, `md_head_ap` réduit à 16 lignes, alias `md_eha = md_eh1`), `dspark.py` (`MAX_B = 64`, `b_logits` 192 lignes), `model.py` (`s_am_*` 256), `prefill.py` (fix identité `is not old` dans `_base_bufs`). Premier run mesuré à `B = 32 R1` (349 misses froids) : **`140,3 tok/s` e2e (`163,8 tok/s` decode)** avant blocage réseau de `peer`.
+  - **Batched DSpark `M = 192` (`B = 2..64` glouton `dk = 5` jusqu'à `B = 32` / `dk = 2` à `B = 64`, `B = 2..16` sampling `T > 0`)** : `altas_fast.c` (`slot_w[2048]`, chunking 64 lignes dans `c_medium_moe_pack_wave`, `N <= 320` dans `c_dspark_batch_moe`), `batch.py` (`M = 192`, grilles `gy64`/`gy128`, `md_head_ap` réduit à 16 lignes, alias `md_eha = md_eh1`), `dspark.py` (`MAX_B = 64`, `b_logits` 192 lignes), `model.py` (`s_am_*` 256), `prefill.py` (fix identité `is not old` dans `_base_bufs`). Premier run mesuré à `B = 32 R1` (349 misses froids) : **`140,3 tok/s` e2e (`163,8 tok/s` decode)** avant blocage réseau de `peer`.
 
 ---
 
@@ -676,21 +676,21 @@ Rapport technique **exact de notre modèle** :
   3. **Shift de routage préfill → decode** : les Top-16 experts du préfill ne capturent que **28,6 % ± 4,5 %** des dispatchs decode par prompt (**12,5 %** poolés sur 40 prompts publics) ; l'expert parallelism gonfle le trafic réseau decode de **91,8×**.
 - Solution MiniMesh : anneau 100 % 1-saut `1 Draft + (TP=2 × PP=3)`, **Single-Pass Snapshot Rollback** pour la vérification `(K+1)` (commit sans relecture de poids en 0,15–0,64 ms/round), decode-only GPU keep-warm, admission UMA conservatrice.
 - Résultats : 9,35 ± 0,11 tok/s sur 27B q8 (2,64× vs stock TB4), 23,63 ± 0,24 tok/s sur 35B-A3B (1,55× vs PP=7, 13,96× vs EP=7), **100 % de parité bit-à-bit** dans la topologie, mêmes pass rates HumanEval.
-- **Pour Athena :** notre TCP sur `thunderbolt0` (33–90 µs) ne souffre pas de la falaise macOS ; le point routage préfill→decode modère l'idée de se fier au préfill (mais notre trace montre 35–39 % de réutilisation des experts admis, 74 % pour count≥5) ; le keep-warm et le rollback sans relecture de poids sont des principes utiles.
+- **Pour Altas :** notre TCP sur `thunderbolt0` (33–90 µs) ne souffre pas de la falaise macOS ; le point routage préfill→decode modère l'idée de se fier au préfill (mais notre trace montre 35–39 % de réutilisation des experts admis, 74 % pour count≥5) ; le keep-warm et le rollback sans relecture de poids sont des principes utiles.
 
 ### 6.2 « Harvest: Opportunistic Peer-to-Peer GPU Caching for LLM Inference » — arXiv:2602.00328
 
 - Utilise la mémoire GPU d'un pair (interconnexion P2P haute bande passante) comme **tier de cache transitoire** pour poids experts et KV cache, au lieu de la DRAM hôte via PCIe.
 - Réduit la latence de transfert d'experts MoE jusqu'à **~10×** et améliore le débit end-to-end de **1,5–2,0×** (Qwen, Phi-3.5) ; latence KV jusqu'à **5,65×** mieux que l'offload CPU.
 - Préserve la correction, sans modification du code modèle.
-- **Pour Athena :** concept applicable si on veut servir des experts depuis la mémoire du pair plutôt que le SSD ; mais nos ~5–6 GB de RAM libre par nœud imposent un arbitrage avec le cache actuel ; lien ~2,1 GB/s ≈ SSD local, donc intérêt surtout pour éviter l'usure/les pics SSD.
+- **Pour Altas :** concept applicable si on veut servir des experts depuis la mémoire du pair plutôt que le SSD ; mais nos ~5–6 GB de RAM libre par nœud imposent un arbitrage avec le cache actuel ; lien ~2,1 GB/s ≈ SSD local, donc intérêt surtout pour éviter l'usure/les pics SSD.
 
 ### 6.3 « DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72 » — arXiv:2604.01621
 
 - Data-parallel sans collectifs : attention répliquée sur chaque rang, experts partitionnés entre pairs, récupération on-demand des experts manquants depuis les GPU pairs avec prefetch asynchrone.
 - DeepSeek-R1 sur GB200 NVL72 : **+8,8 %** TPS/GPU à TPS/user comparable (20–100 TPS/user, 8K in / 1K out).
 - Efficace quand la bande passante pair est élevée et la fenêtre de calcul par couche suffisante (surtout en phase contexte).
-- **Pour Athena :** même famille d'idée que Harvest ; possible si on ajoute du cache d'experts sur le pair.
+- **Pour Altas :** même famille d'idée que Harvest ; possible si on ajoute du cache d'experts sur le pair.
 
 ### 6.4 « Pooling a Tablet and a Workstation Over Thunderbolt to Run a 177B Model » (blog, sept. 2026)
 
@@ -716,29 +716,29 @@ Rapport technique **exact de notre modèle** :
 - Gains : prefill **1,52–4,19×**, decode **2,10–15,58×** vs baselines évalués ; >1 tok/s sur un modèle trillion-paramètres avec une seule RTX 5090 et ≤32 GB RAM.
 - Note clé : pour GLM5.2, **seulement ~5 %** de la latence de transfert SSD peut être cachée derrière le calcul, car le transfert est bien plus long que le calcul d'une couche ; même un expert correctement prédit arrive souvent trop tard.
 - Réduit le trafic I/O par token de 1,8× vs llama.cpp et 1,5× vs KTransformers.
-- **Pour Athena :** soutient que la priorité est de **réduire les lectures** (préchargement, admission, éviction) plutôt que le prefetch profond ; nos experts 17,93 Mo / ~2,2 GB/s ≈ 8 ms sont cohérents avec cette conclusion.
+- **Pour Altas :** soutient que la priorité est de **réduire les lectures** (préchargement, admission, éviction) plutôt que le prefetch profond ; nos experts 17,93 Mo / ~2,2 GB/s ≈ 8 ms sont cohérents avec cette conclusion.
 
 ### 7.2 « Dual-Blade: Dual-Path NVMe-Direct KV-Cache Offloading for Edge LLM Inference » — arXiv:2604.26557
 
 - Deux chemins pour le KV cache : **page cache** ou **NVMe-direct** (adressage LBA contigu, bypass filesystem), choix dynamique selon la mémoire disponible ; pipeline parallèle adaptatif I/O ↔ DMA GPU.
 - Prefill −33,1 %, decode −42,4 %, utilisation SSD 2,2×.
-- **Pour Athena :** utile si des KV/prefix caches débordent sur SSD ; moins critique avec le KV global V4.1 à 890 B/token et le KV persistant ÷8.
+- **Pour Altas :** utile si des KV/prefix caches débordent sur SSD ; moins critique avec le KV global V4.1 à 890 B/token et le KV persistant ÷8.
 
 ### 7.3 « A Flat KV Cache Storage Architecture for LLM Serving » — arXiv:2610.38355
 
 - Critique la hiérarchie DRAM/NVMe pour les workloads agentiques : le staging DRAM et l'éviction fragmentée bloquent la restauration SSD ; propose un layout **flat** sur SSD, préchargement sensible à la taille (HRRN) et ré-admission dans l'ordre d'arrivée.
 - TTFT sous charge : 12,3 s Mooncake / 9,0 s Tutti → 4,95 s FlatCake.
-- **Pour Athena :** pertinent si nos sessions longues/prefix cache déportent des blocs sur SSD.
+- **Pour Altas :** pertinent si nos sessions longues/prefix cache déportent des blocs sur SSD.
 
 ### 7.4 « ITME: Inference Tiered Memory Expansion with Disaggregated CXL-Hybrid Memories » — arXiv:2606.12556
 
 - Mémoire CXL-hybride byte-addressable pour étendre la capacité KV/prefix au-delà de la DRAM hôte ; prefetch DMA pipeliné multi-niveaux ; +35,7 % de débit vs CPU offloading, 1,80× vs NVMe-oF.
-- **Pour Athena :** hardware spécifique, mais valide l'idée d'un tier mémoire dédié aux états persistants.
+- **Pour Altas :** hardware spécifique, mais valide l'idée d'un tier mémoire dédié aux états persistants.
 
 ### 7.5 « HBF Sucks? A Full-Stack Characterization of High-Bandwidth Flash for KV-Centric LLM Serving » — arXiv:2608.11668
 
 - Pour KV serving, HBF augmente la latence end-to-end de 2–5,5× et réduit le bonput SLO max de 1,1–2,7× vs SSD à capacité égale ; les writes HBF sont un piège (usure/thermique).
-- **Pour Athena :** à garder comme garde-fou si on envisage un stockage flash haute bande passante ; notre problème actuel est plutôt l'usure/thermique du QLC de peer.
+- **Pour Altas :** à garder comme garde-fou si on envisage un stockage flash haute bande passante ; notre problème actuel est plutôt l'usure/thermique du QLC de peer.
 
 ### 7.6 Autres systèmes proches
 
@@ -756,14 +756,14 @@ Rapport technique **exact de notre modèle** :
 
 | Méthode | Type | Précision / rappel annoncé | Coût | Lossless comme hint ? |
 |---|---|---|---|---|
-| Router lens (2612.13265) | sans entraînement | ~83 % (77–89 %) / Athena 72,4 % r@6 | 1 GEMV + top-k / couche | oui |
+| Router lens (2612.13265) | sans entraînement | ~83 % (77–89 %) / Altas 72,4 % r@6 | 1 GEMV + top-k / couche | oui |
 | FATE (2502.12224) | gate-in sans entraînement | 78,8 % exact ; 97,15 % avec seuil 75e pct | léger | oui |
 | ProMoE (2410.22134) | MLP 2 couches/layer | 84,7 % (CPU 200 µs) ; stride −5 % | ~2 M params/layer | oui |
 | SpecPrefetch (2607.24787) | adaptateur low-rank | R@8 85–89 %, R@10 92–95 % | ~6,48 M params (30B) | oui |
 | LLaPor/PreScope (2509.23638) | layer-aware | Top-4 94–99 % ; 0,12–0,48 ms/layer | 0,5–2,8 Mo/layer | oui |
 | ExpertFlow (2410.17954) | Transformer all-layers | jusqu'à 95 % | plus lourd | oui |
 | Pre-Attention (2511.10676) | 2 fonctions linéaires avant attention | 93–97,6 % | léger | oui |
-| ST-MoE (2606.15453) | tables CCT+HT | 85 % annoncé ; Athena ~40–59 % | très léger | oui |
+| ST-MoE (2606.15453) | tables CCT+HT | 85 % annoncé ; Altas ~40–59 % | très léger | oui |
 | MoE-Beyond (2508.17137) | Transformer multi-label | 97,5 % acc / 86,6 % F1 | moyen | oui |
 | SeqMoE (2609.12978) | Mamba2 seq2seq multi-pas | 85,81 % DSV4 top(k+3) ; Seq-8 −3,58 pts | ~120–228 Mo prédicteurs | oui |
 | Speculating Experts (2603.19289) | quasi-hidden state + estimateur | ~90 % recall@k hors premières couches | 17–45 M params | prédiction oui, exécution non |
@@ -791,7 +791,7 @@ Rapport technique **exact de notre modèle** :
 
 ### 8.3 Systèmes 2 machines / Thunderbolt / NVMe
 
-| Papier | Plateforme | Résultat clé | Pertinence Athena |
+| Papier | Plateforme | Résultat clé | Pertinence Altas |
 |---|---|---|---|
 | MiniMesh (2612.03838) | 7 × M4 16GB TB4 | 9,35 tok/s 27B q8 ; 23,63 tok/s 35B-A3B ; parité bit-exacte | murs TB4/DVFS/shift routing ; keep-warm, rollback |
 | Harvest (2602.00328) | GPU pairs P2P | expert transfer ~10×, e2e 1,5–2,0× | cache pair comme tier |
@@ -804,10 +804,10 @@ Rapport technique **exact de notre modèle** :
 
 ---
 
-## 9. Plan d'action recommandé pour Athena
+## 9. Plan d'action recommandé pour Altas
 
 ### Priorité 0 — hygiène et instrumentation
-- Garder `ATHENA_PRED_PROBE=0` par défaut (fait) ; étendre la sonde au préfill / batch décode si utile pour comparer les régimes.
+- Garder `ALTAS_PRED_PROBE=0` par défaut (fait) ; étendre la sonde au préfill / batch décode si utile pour comparer les régimes.
 - Mettre en place un simulateur **event-atomic** du cache (inspiré arXiv:2608.07911) plutôt que le replay séquentiel actuel ; valider sur conversations distinctes.
 - Surveiller les rereads/`pf_rereads` par tour dans `/health` ; ajouter éventuellement un compteur de lectures par couche.
 
@@ -936,6 +936,6 @@ Rapport technique **exact de notre modèle** :
 - Blog : *Pooling a Tablet and a Workstation Over Thunderbolt to Run a 177B Model* (sept. 2026).
 
 ### Notes et exclusions
-- Certains papiers sont approximatifs ou lossy (voir §5.5) : à ne pas intégrer dans Athena tel quel.
+- Certains papiers sont approximatifs ou lossy (voir §5.5) : à ne pas intégrer dans Altas tel quel.
 - Les chiffres des papiers sont des mesures sur leurs modèles/hardwares respectifs ; ne pas les traiter comme des garanties pour DeepSeek-V4.1-Flash.
 - Les gains hors-ligne de cache doivent être revalidés en **event-atomic** et sur conversations distinctes.

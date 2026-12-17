@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "models/deepseek_v41"))
 
-from athena_dist import Link, PeerProcess, DEFAULT_PEER, DEFAULT_PORT, DEFAULT_TRANSPORT
+from altas_dist import Link, PeerProcess, DEFAULT_PEER, DEFAULT_PORT, DEFAULT_TRANSPORT
 from model import DeepSeekV41, open_gpu, CMD_PREFILL_FULL, CMD_RESET, CMD_QUIT
 from chat import format_chat
 
@@ -40,7 +40,7 @@ CODE_LANG_GROUPS = [
 def gather_code_samples(max_chars=180_000):
     """Collect balanced multi-language source snippets (C, C++, Python, JS, TS, Java, Rust, Go, Shell, SQL, Web)."""
     roots = [
-        *os.environ.get("ATHENA_CODE_ROOTS", "").split(os.pathsep),
+        *os.environ.get("ALTAS_CODE_ROOTS", "").split(os.pathsep),
         os.path.expanduser("~/dev"),
         os.path.expanduser("~/.local"),
         "/usr/include",

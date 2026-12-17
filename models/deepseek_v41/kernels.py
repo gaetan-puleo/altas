@@ -11,7 +11,7 @@ Décodage : table LDS de 256 entrées (un octet de poids -> ses deux valeurs e2m
 lieu d'une conversion par quartet ; poids = e2m1_raw * 2^(échelle + 14 - 127) comme le noyau HIP (DEC = 1)."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "kernels"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "forge"))
 import asm
 from asm import Kernel
 

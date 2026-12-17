@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Minimalist, 100% Model-Agnostic OpenAI-compatible HTTP/SSE server for Athena.
+"""Minimalist, 100% Model-Agnostic OpenAI-compatible HTTP/SSE server for Altas.
 
-Powered by `athena_serve.ContinuousScheduler` + `RadixPrefixCache`:
+Powered by `altas_serve.ContinuousScheduler` + `RadixPrefixCache`:
   - Serves up to `max_batch` (default 6) simultaneous conversations via true continuous batching!
   - Automatically switches B == 1 -> speculative decoding (e.g. DSpark 35-41 tok/s) and B >= 2 -> batched GPU decode!
   - Shares KV prefixes (system prompts, tool schemas, multi-turn history) across 32+ cached conversations!
@@ -15,11 +15,11 @@ MAX_BODY_BYTES = 32 << 20  # 32 MiB request body cap
 ROOT = os.path.dirname(os.path.realpath(__file__))
 MODELS_DIR = os.path.join(ROOT, "models")
 sys.path.insert(0, ROOT)
-from athena_dist import Link, PeerProcess, detect_second_cable, CMD_QUIT, DEFAULT_PEER, DEFAULT_PORT, DEFAULT_TRANSPORT
-from athena_serve import ContinuousScheduler, ConversationRequest
+from altas_dist import Link, PeerProcess, detect_second_cable, CMD_QUIT, DEFAULT_PEER, DEFAULT_PORT, DEFAULT_TRANSPORT
+from altas_serve import ContinuousScheduler, ConversationRequest
 
 
-class _AthenaHTTPServer(ThreadingHTTPServer):
+class _AltasHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 256
@@ -29,7 +29,7 @@ def load_model_module(name):
     path = os.path.join(MODELS_DIR, name, "model.py")
     if not os.path.isfile(path):
         sys.exit(f"unknown model: {name}")
-    spec = importlib.util.spec_from_file_location(f"athena_model_{name}", path)
+    spec = importlib.util.spec_from_file_location(f"altas_model_{name}", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -160,7 +160,7 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
                         "spec": spec,
                     })
                 elif path == "/v1/models":
-                    self._json(200, {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "athena"}]})
+                    self._json(200, {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "altas"}]})
                 else:
                     self._json(404, {"error": "not found"})
 
@@ -382,10 +382,10 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
             def log_message(self, fmt, *args):
                 print(f"[serve] {self.address_string()} {fmt % args}", file=sys.stderr, flush=True)
 
-        srv = _AthenaHTTPServer((host, port), Handler)
+        srv = _AltasHTTPServer((host, port), Handler)
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
         print(
-            f"athena serve: {model_name} ({model.world}x Strix Halo, max_batch={max_batch}, sessions={max_sessions}, dspark={dspark}) "
+            f"altas serve: {model_name} ({model.world}x Strix Halo, max_batch={max_batch}, sessions={max_sessions}, dspark={dspark}) "
             f"on http://{host}:{port} ({len(gpu.kt)} asm kernels)",
             file=sys.stderr, flush=True,
         )
@@ -415,7 +415,7 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="athena serve")
+    ap = argparse.ArgumentParser(prog="altas serve")
     ap.add_argument("model")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
@@ -433,7 +433,7 @@ def main():
                     help="max lookup drafts per step")
     ap.set_defaults(lookup=True)
     ap.add_argument("--preload-gb", default="0", help="GiB of popular experts to preload per machine (or 'auto' for 60 GiB)")
-    ap.add_argument("--cache-gb", type=float, default=None, help="max GiB of routed experts cached per machine (default: ATHENA_CACHE_GB or 64)")
+    ap.add_argument("--cache-gb", type=float, default=None, help="max GiB of routed experts cached per machine (default: ALTAS_CACHE_GB or 64)")
     ap.add_argument("--max-seq", type=int, default=1048576)
     ap.add_argument("--max-batch", type=int, default=64, help="max simultaneous conversations in continuous batching")
     ap.add_argument("--max-sessions", type=int, default=128, help="max cached conversation prefixes in RadixPrefixCache")

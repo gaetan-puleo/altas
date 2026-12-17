@@ -18,8 +18,8 @@ Example from original weights before splitting the model across the 2 nodes:
 Or only a node's own rank:
     python tools/repack_all.py --weights /path/to/DeepSeek-V4.1-Flash-1214 \
         --out /path/to/DeepSeek-V4.1-Flash-1214-repacked --ranks 0
-Ownership env (ATHENA_OWNERS_MAP, ATHENA_HOT_FRAC, ATHENA_HOT_R0_RATIO,
-ATHENA_COLD_R0_RATIO) must match the runtime configuration.
+Ownership env (ALTAS_OWNERS_MAP, ALTAS_HOT_FRAC, ALTAS_HOT_R0_RATIO,
+ALTAS_COLD_R0_RATIO) must match the runtime configuration.
 """
 import argparse, json, os, re, shutil, struct, subprocess, sys, time
 import numpy as np
@@ -166,10 +166,10 @@ def main():
     ap.add_argument("--weights", required=True, help="original full safetensors checkpoint dir (read-only)")
     ap.add_argument("--out", default="", help="output dir for repacked weights (default: <weights>-repacked)")
     ap.add_argument("--ranks", default="0,1", help="comma-separated expert rank stores to build (default: 0,1)")
-    ap.add_argument("--owners-map", default=os.environ.get("ATHENA_OWNERS_MAP", "ds41-pop.f32"))
-    ap.add_argument("--hot-frac", type=float, default=None, help="override ATHENA_HOT_FRAC (default 0.80)")
-    ap.add_argument("--hot-r0-ratio", type=float, default=None, help="override ATHENA_HOT_R0_RATIO (default 0.50)")
-    ap.add_argument("--cold-r0-ratio", type=float, default=None, help="override ATHENA_COLD_R0_RATIO (default 0.50; prod uses 0.65)")
+    ap.add_argument("--owners-map", default=os.environ.get("ALTAS_OWNERS_MAP", "ds41-pop.f32"))
+    ap.add_argument("--hot-frac", type=float, default=None, help="override ALTAS_HOT_FRAC (default 0.80)")
+    ap.add_argument("--hot-r0-ratio", type=float, default=None, help="override ALTAS_HOT_R0_RATIO (default 0.50)")
+    ap.add_argument("--cold-r0-ratio", type=float, default=None, help="override ALTAS_COLD_R0_RATIO (default 0.50; prod uses 0.65)")
     ap.add_argument("--skip-engram", action="store_true")
     ap.add_argument("--skip-experts", action="store_true")
     ap.add_argument("--skip-verify", action="store_true")
@@ -184,10 +184,10 @@ def main():
         raise SystemExit("[repack_all] --out must be a separate directory from --weights (input is read-only)")
     repack_dir = os.path.join(out_root, "repack_v2")
     os.makedirs(repack_dir, exist_ok=True)
-    os.environ["ATHENA_OWNERS_MAP"] = a.owners_map
-    if a.hot_frac is not None: os.environ["ATHENA_HOT_FRAC"] = str(a.hot_frac)
-    if a.hot_r0_ratio is not None: os.environ["ATHENA_HOT_R0_RATIO"] = str(a.hot_r0_ratio)
-    if a.cold_r0_ratio is not None: os.environ["ATHENA_COLD_R0_RATIO"] = str(a.cold_r0_ratio)
+    os.environ["ALTAS_OWNERS_MAP"] = a.owners_map
+    if a.hot_frac is not None: os.environ["ALTAS_HOT_FRAC"] = str(a.hot_frac)
+    if a.hot_r0_ratio is not None: os.environ["ALTAS_HOT_R0_RATIO"] = str(a.hot_r0_ratio)
+    if a.cold_r0_ratio is not None: os.environ["ALTAS_COLD_R0_RATIO"] = str(a.cold_r0_ratio)
     ranks = [int(x) for x in a.ranks.split(",") if x.strip() != ""]
     for r in ranks:
         if r not in (0, 1):
@@ -247,9 +247,9 @@ def main():
         "out_dir": out_root,
         "ranks": ranks,
         "owners_map": a.owners_map,
-        "hot_frac": float(os.environ.get("ATHENA_HOT_FRAC", "0.80")),
-        "hot_r0_ratio": float(os.environ.get("ATHENA_HOT_R0_RATIO", "0.50")),
-        "cold_r0_ratio": float(os.environ.get("ATHENA_COLD_R0_RATIO", "0.50")),
+        "hot_frac": float(os.environ.get("ALTAS_HOT_FRAC", "0.80")),
+        "hot_r0_ratio": float(os.environ.get("ALTAS_HOT_R0_RATIO", "0.50")),
+        "cold_r0_ratio": float(os.environ.get("ALTAS_COLD_R0_RATIO", "0.50")),
         "engram_layers": engram_layers,
         "with_slim": bool(a.with_slim),
         "slim_applied": False,

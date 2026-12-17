@@ -1,6 +1,6 @@
 """Ultra-fast 3-layer DSpark speculative drafter (mtp.0..2) on 1 or 2 Strix Halos (pure Python + gfx1151 ASM).
 
-Optimizations (combining Athena saturated ASM + ds41x tricks):
+Optimizations (combining Altas saturated ASM + ds41x tricks):
   - Fixed barrier ordering in feed_main / feed_main_k (zero s_tmp data race -> full acceptance!)
   - FP8S quantized copy of lm_head for drafting (half the bytes: 1.5 ms vs 3.1 ms, target verify stays exact BF16!)
   - Early confidence cut BEFORE lm_head (skips head entirely when p0 < pmin_head) and BEFORE each mk_head_w!
@@ -9,7 +9,7 @@ Optimizations (combining Athena saturated ASM + ds41x tricks):
 """
 import ctypes, math, os, struct, sys, time
 import numpy as np
-from athena_kfd import MEM_CACHED
+from altas_kfd import MEM_CACHED
 try:
     from verify import _flib as _DS_FLIB, _KfdQueue as _DsKfdQueue, _KfdKernel as _DsKfdKernel
 except Exception:
@@ -157,8 +157,8 @@ class DSparkDrafter:
         del mk_bf16
 
         # Quantize local slice of head.weight into 4-bit on GPU in ~4.8 ms (166 MB vs 691 MB BF16 -> 0.76 ms draft head!)
-        # Optional ATHENA_DSPARK_HEAD=i6 reuses m.head_i6 (248 MB, already in GPU RAM) for A/B acceptance testing.
-        self._head_mode = os.environ.get("ATHENA_DSPARK_HEAD", "i4").strip().lower()
+        # Optional ALTAS_DSPARK_HEAD=i6 reuses m.head_i6 (248 MB, already in GPU RAM) for A/B acceptance testing.
+        self._head_mode = os.environ.get("ALTAS_DSPARK_HEAD", "i4").strip().lower()
         if self._head_mode == "i6" and hasattr(m, "head_i6"):
             self.head_i4 = None
             self.head_sc4 = None
@@ -281,7 +281,7 @@ class DSparkDrafter:
         for s_i, b in enumerate(self.blocks):
             self._fm_kv_ptrs[s_i, :] = b["win_kv"].ctypes.data
         self._gr_feed = {}
-        self._ds_kcap = max(32, min(256, int(os.environ.get("ATHENA_DSPARK_KCAP", "64"))))
+        self._ds_kcap = max(32, min(256, int(os.environ.get("ALTAS_DSPARK_KCAP", "64"))))
         self._ds_tx = np.empty(self._ds_kcap * 2, dtype=np.float32)
         self._ds_rx = np.empty(self._ds_kcap * 2, dtype=np.float32)
         self._ds_tx_mv = memoryview(self._ds_tx).cast("B")
@@ -554,7 +554,7 @@ class DSparkDrafter:
         B = self.block_size
         lim_b = _fbits(hp["swiglu_limit"]); attn_sc = _fbits(hd ** -0.5)
 
-        _ds_prof = os.environ.get("ATHENA_DS_PROF") == "1"
+        _ds_prof = os.environ.get("ALTAS_DS_PROF") == "1"
         if _ds_prof:
             tp = {"init": 0.0, "attn": 0.0, "net": 0.0, "rt": 0.0, "moe": 0.0, "pre": 0.0, "head": 0.0, "mk": 0.0}
             _t0 = time.perf_counter()
@@ -1219,7 +1219,7 @@ class DSparkDrafter:
             return [self.draft(last_tokens[0], sl0.pos - 1, pmin=0.0 if pcum > 0.0 else pmin, max_k=draft_k, pcum=pcum)]
         self._ensure_batch()
         m, g, hp = self.m, self.g, self.m.hp
-        _sp = (os.environ.get("ATHENA_DSB_SUBPROF", "0") == "1" and self.rank == 0)
+        _sp = (os.environ.get("ALTAS_DSB_SUBPROF", "0") == "1" and self.rank == 0)
         if _sp:
             _t0 = time.perf_counter()
             _dt = {"prep": 0.0, "attn": 0.0, "ar1": 0.0, "moe": 0.0, "ar2": 0.0, "head": 0.0, "mk": 0.0}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""athena_dist — shared pure-Python distributed base for Athena (1- or 2-cable Thunderbolt / USB4STREAM).
+"""altas_dist — shared pure-Python distributed base for Altas (1- or 2-cable Thunderbolt / USB4STREAM).
 
 Ports and improves all low-latency / high-throughput tricks for Strix Halo clusters:
   - SO_BUSY_POLL (50 us) + TCP_NODELAY + TCP_QUICKACK + 8 MiB socket buffers
@@ -20,8 +20,8 @@ import numpy as np
 _FAST_EXCHANGE = None
 _FAST_TBSTREAM = None
 try:
-    _fast_so = os.path.join(os.path.dirname(os.path.realpath(__file__)), "build", "libathena_fast.so")
-    if os.path.isfile(_fast_so) and os.environ.get("ATHENA_C_FAST", "1") != "0":
+    _fast_so = os.path.join(os.path.dirname(os.path.realpath(__file__)), "build", "libaltas_fast.so")
+    if os.path.isfile(_fast_so) and os.environ.get("ALTAS_C_FAST", "1") != "0":
         _flib = ctypes.CDLL(_fast_so)
         _fx = _flib.c_exchange_raw
         _fx.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
@@ -37,26 +37,26 @@ except Exception:
     _FAST_EXCHANGE = None
     _FAST_TBSTREAM = None
 
-DEFAULT_PORT = int(os.environ.get("ATHENA_DIST_PORT", "7741"))
-DEFAULT_PEER = os.environ.get("ATHENA_PEER", "<ip>")
-DEFAULT_PEER2 = os.environ.get("ATHENA_PEER2", "<ip>")
+DEFAULT_PORT = int(os.environ.get("ALTAS_DIST_PORT", "7741"))
+DEFAULT_PEER = os.environ.get("ALTAS_PEER", "<ip>")
+DEFAULT_PEER2 = os.environ.get("ALTAS_PEER2", "<ip>")
 
 # ---- bulk-data transport selection -------------------------------------------------------
 # "tcp"  : historical thunderbolt_net path (default, always available)
 # "usb4" : raw USB4STREAM rails through the local tbrelay Unix relays (one per cable).
 #          Control messages still use the TCP socket, so PeerProcess / readiness is unchanged.
-DEFAULT_TRANSPORT = os.environ.get("ATHENA_TRANSPORT", "tcp")
-USB4_SOCK0 = os.environ.get("ATHENA_USB4_SOCK0", "/tmp/tbrelay.sock")    # rail 0 (tbrelay channel 0)
-USB4_SOCK1 = os.environ.get("ATHENA_USB4_SOCK1", "/tmp/tbrelay1.sock")   # rail 1 (optional 2nd cable)
-USB4_RAILS = os.environ.get("ATHENA_USB4_RAILS")                        # "1" or "2"; auto when unset
-TBSTREAM_DEV0 = os.environ.get("ATHENA_TBSTREAM0", "/dev/tbstream1")    # direct USB4STREAM rail 0 (cable 1)
-TBSTREAM_DEV1 = os.environ.get("ATHENA_TBSTREAM1", "/dev/tbstream0")    # direct USB4STREAM rail 1 (cable 0)
-TBSTREAM_STRIPE_MIN = int(os.environ.get("ATHENA_TBSTREAM_STRIPE_MIN", "256"))
+DEFAULT_TRANSPORT = os.environ.get("ALTAS_TRANSPORT", "tcp")
+USB4_SOCK0 = os.environ.get("ALTAS_USB4_SOCK0", "/tmp/tbrelay.sock")    # rail 0 (tbrelay channel 0)
+USB4_SOCK1 = os.environ.get("ALTAS_USB4_SOCK1", "/tmp/tbrelay1.sock")   # rail 1 (optional 2nd cable)
+USB4_RAILS = os.environ.get("ALTAS_USB4_RAILS")                        # "1" or "2"; auto when unset
+TBSTREAM_DEV0 = os.environ.get("ALTAS_TBSTREAM0", "/dev/tbstream1")    # direct USB4STREAM rail 0 (cable 1)
+TBSTREAM_DEV1 = os.environ.get("ALTAS_TBSTREAM1", "/dev/tbstream0")    # direct USB4STREAM rail 1 (cable 0)
+TBSTREAM_STRIPE_MIN = int(os.environ.get("ALTAS_TBSTREAM_STRIPE_MIN", "256"))
 
 SO_BUSY_POLL = 46          # Linux SOL_SOCKET option (cuts direct Thunderbolt RTT from ~240 us to ~40 us)
 TCP_QUICKACK = 12          # Linux IPPROTO_TCP option
 SPLIT_MIN_BYTES = 131072    # use threaded full-duplex above 128 KiB (safe under default Linux 208 KiB wmem_max)
-STRIPE_MIN_BYTES = int(os.environ.get("ATHENA_STRIPE_MIN", "8192"))  # min payload to stripe across 2 cables
+STRIPE_MIN_BYTES = int(os.environ.get("ALTAS_STRIPE_MIN", "8192"))  # min payload to stripe across 2 cables
 
 _HDR = struct.Struct("<III")  # (magic, tag, nbytes)
 _MAGIC = 0x31345441           # "AT41"
@@ -118,7 +118,7 @@ class _RawCharFD:
         while sent < n:
             r = os.write(self._fd, mv[sent:])
             if r <= 0:
-                raise ConnectionError("athena_dist: tbstream write closed")
+                raise ConnectionError("altas_dist: tbstream write closed")
             sent += r
 
     def recv_into(self, mv, nbytes=0, flags=0):
@@ -144,7 +144,7 @@ def _connect_unix(path, timeout):
     except OSError as e:
         s.close()
         raise ConnectionError(
-            f"athena_dist: cannot connect to USB4 relay {path} ({e}); "
+            f"altas_dist: cannot connect to USB4 relay {path} ({e}); "
             f"start it with: sudo systemctl start ds41-relays"
         )
     return s
@@ -186,12 +186,12 @@ def _recv_exact(sock, mv, spin=False, max_spin_sec=None):
                 if (spins & 1023) == 0:
                     now = time.monotonic()
                     if deadline is not None and now >= deadline:
-                        raise socket.timeout("athena_dist: timed out waiting for peer")
+                        raise socket.timeout("altas_dist: timed out waiting for peer")
                     if spin_until is not None and now >= spin_until:
                         break
                 continue
             if r == 0:
-                raise ConnectionError("athena_dist: peer closed connection")
+                raise ConnectionError("altas_dist: peer closed connection")
             got += r
             spins = 0
         if got == n:
@@ -199,7 +199,7 @@ def _recv_exact(sock, mv, spin=False, max_spin_sec=None):
     while got < n:
         r = sock.recv_into(mv[got:])
         if r == 0:
-            raise ConnectionError("athena_dist: peer closed connection")
+            raise ConnectionError("altas_dist: peer closed connection")
         got += r
 
 
@@ -214,18 +214,18 @@ def _recv_frame(sock, expected_tag=None, out_mv=None, spin=False, exact=False, m
     _recv_exact(sock, memoryview(hdr), spin=spin, max_spin_sec=max_spin_sec)
     magic, tag, n = _HDR.unpack(hdr)
     if magic != _MAGIC:
-        raise RuntimeError(f"athena_dist: bad frame magic {magic:#x}")
+        raise RuntimeError(f"altas_dist: bad frame magic {magic:#x}")
     if expected_tag is not None and tag != expected_tag:
-        raise RuntimeError(f"athena_dist: expected tag {expected_tag}, got {tag}")
+        raise RuntimeError(f"altas_dist: expected tag {expected_tag}, got {tag}")
     if out_mv is None:
         buf = bytearray(n)
         if n:
             _recv_exact(sock, memoryview(buf), spin=spin, max_spin_sec=max_spin_sec)
         return tag, buf
     if exact and len(out_mv) != n:
-        raise ValueError(f"athena_dist: frame size mismatch (expected {len(out_mv)}, got {n})")
+        raise ValueError(f"altas_dist: frame size mismatch (expected {len(out_mv)}, got {n})")
     if len(out_mv) < n:
-        raise ValueError(f"athena_dist: buffer too small ({len(out_mv)} < {n})")
+        raise ValueError(f"altas_dist: buffer too small ({len(out_mv)} < {n})")
     if n:
         _recv_exact(sock, out_mv[:n], spin=spin, max_spin_sec=max_spin_sec)
     return tag, n
@@ -283,7 +283,7 @@ class Link:
         """Attach to the local tbrelay relays: rail 0 (+ rail 1 when present)."""
         if rails <= 0:
             raise ConnectionError(
-                f"athena_dist: USB4 transport requested but {USB4_SOCK0} is missing; "
+                f"altas_dist: USB4 transport requested but {USB4_SOCK0} is missing; "
                 f"start the relays with: sudo systemctl start ds41-relays"
             )
         data = [_connect_unix(USB4_SOCK0, timeout)]
@@ -299,7 +299,7 @@ class Link:
     def _tbstream_data(cls, rails):
         """Open direct /dev/tbstream* character devices (zero tbrelay hops, ~5-27 us RTT!)."""
         if rails <= 0:
-            raise ConnectionError(f"athena_dist: tbstream transport requested but {TBSTREAM_DEV0} is missing")
+            raise ConnectionError(f"altas_dist: tbstream transport requested but {TBSTREAM_DEV0} is missing")
         data = [_RawCharFD(TBSTREAM_DEV0)]
         if rails >= 2:
             try:
@@ -317,7 +317,7 @@ class Link:
             rx = bytearray(len(_USB4_PING))
             _recv_exact(s, memoryview(rx), spin=False)
             if bytes(rx) != _USB4_PING:
-                raise ConnectionError(f"athena_dist: USB4 rail {idx} handshake failed (got {bytes(rx)!r})")
+                raise ConnectionError(f"altas_dist: USB4 rail {idx} handshake failed (got {bytes(rx)!r})")
 
     @classmethod
     def listen(cls, host="0.0.0.0", port=DEFAULT_PORT, dual=False, timeout=60.0, spin=False,
@@ -337,7 +337,7 @@ class Link:
             while len(roles) < len(need):
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    raise socket.timeout("athena_dist: timed out waiting for peer connections")
+                    raise socket.timeout("altas_dist: timed out waiting for peer connections")
                 srv.settimeout(rem)
                 conn, _ = srv.accept()
                 conn.settimeout(min(5.0, rem))
@@ -363,7 +363,7 @@ class Link:
                 peer_rails = rbuf[0] if len(rbuf) >= 1 else len(data)
                 if peer_rails != len(data):
                     raise ConnectionError(
-                        f"athena_dist: {transport} rail count mismatch (follower={len(data)}, leader={peer_rails})"
+                        f"altas_dist: {transport} rail count mismatch (follower={len(data)}, leader={peer_rails})"
                     )
                 cls._usb4_rail_barrier(data)
             else:
@@ -395,7 +395,7 @@ class Link:
                     s.close()
                     last = e
                     time.sleep(0.05)
-            raise ConnectionError(f"athena_dist: cannot connect to {ip}:{port} ({last})")
+            raise ConnectionError(f"altas_dist: cannot connect to {ip}:{port} ({last})")
 
         ctrl = _dial(peer, 0)
         data = []
@@ -409,7 +409,7 @@ class Link:
                 _send_frame(ctrl, CMD_READY, memoryview(struct.pack("<B", len(data))))
                 if peer_rails != len(data):
                     raise ConnectionError(
-                        f"athena_dist: {transport} rail count mismatch (leader={len(data)}, follower={peer_rails})"
+                        f"altas_dist: {transport} rail count mismatch (leader={len(data)}, follower={peer_rails})"
                     )
                 cls._usb4_rail_barrier(data)
             else:
@@ -507,20 +507,20 @@ class Link:
     def exchange_raw(self, tx_mv, rx_mv):
         """Zero-header fixed-size full-duplex exchange.
         Uses direct /dev/tbstream* C fastpath (~5-27 us RTT, 128 KiB chunked) when transport='tbstream',
-        GIL-free C socket fastpath when libathena_fast.so is built, or pure-Python fallback."""
+        GIL-free C socket fastpath when libaltas_fast.so is built, or pure-Python fallback."""
         n = len(tx_mv)
         if len(rx_mv) != n:
-            raise ValueError(f"athena_dist: exchange_raw size mismatch ({n} != {len(rx_mv)})")
+            raise ValueError(f"altas_dist: exchange_raw size mismatch ({n} != {len(rx_mv)})")
         if self._is_tbstream:
             if _FAST_TBSTREAM is None:
-                raise RuntimeError("athena_dist: tbstream transport requires build/libathena_fast.so")
+                raise RuntimeError("altas_dist: tbstream transport requires build/libaltas_fast.so")
             use2 = (self._fd1 >= 0 and n >= TBSTREAM_STRIPE_MIN)
             mid = ((n // 2) & ~63) if use2 else 0
             tx_a = np.frombuffer(tx_mv, dtype=np.uint8)
             rx_a = np.frombuffer(rx_mv, dtype=np.uint8)
             rc = _FAST_TBSTREAM(self._fd0, self._fd1 if use2 else -1, tx_a.ctypes.data, rx_a.ctypes.data, n, mid)
             if rc != 0:
-                raise ConnectionError(f"athena_dist: c_tbstream_exchange failed (rc={rc})")
+                raise ConnectionError(f"altas_dist: c_tbstream_exchange failed (rc={rc})")
             return
         if _FAST_EXCHANGE is not None and self._fd0 >= 0 and n < SPLIT_MIN_BYTES * 2:
             use2 = (self._fd1 >= 0 and n >= STRIPE_MIN_BYTES)
@@ -532,8 +532,8 @@ class Link:
             if rc == 0:
                 return
             if rc == -110:  # ETIMEDOUT
-                raise socket.timeout("athena_dist: timed out waiting for peer")
-            raise ConnectionError(f"athena_dist: c_exchange_raw failed (rc={rc})")
+                raise socket.timeout("altas_dist: timed out waiting for peer")
+            raise ConnectionError(f"altas_dist: c_exchange_raw failed (rc={rc})")
         if len(self.data) >= 2 and n >= STRIPE_MIN_BYTES and n < SPLIT_MIN_BYTES * 2:
             mid = (n // 2) & ~63
             s0, s1 = self.data[0], self.data[1]
@@ -592,14 +592,14 @@ class Link:
     def exchange_bytes(self, tx_mv, rx_mv, tag=101):
         n = len(tx_mv)
         if len(rx_mv) != n:
-            raise ValueError(f"athena_dist: exchange_bytes size mismatch ({n} != {len(rx_mv)})")
+            raise ValueError(f"altas_dist: exchange_bytes size mismatch ({n} != {len(rx_mv)})")
         if self._is_tbstream:
             th = bytearray(_HDR.pack(_MAGIC, tag, n))
             rh = bytearray(12)
             self.exchange_raw(memoryview(th), memoryview(rh))
             magic, rtag, rn = _HDR.unpack(rh)
             if magic != _MAGIC or rtag != tag or rn != n:
-                raise ValueError(f"athena_dist: tbstream bad frame (magic={magic:#x} tag={rtag}!={tag} len={rn}!={n})")
+                raise ValueError(f"altas_dist: tbstream bad frame (magic={magic:#x} tag={rtag}!={tag} len={rn}!={n})")
             if n > 0:
                 self.exchange_raw(tx_mv, rx_mv)
             return
@@ -741,20 +741,20 @@ def sync_repo(peer, root):
         timeout=60,
     )
     if r.returncode != 0:
-        raise RuntimeError(f"athena_dist: rsync to {peer} failed: {r.stderr.strip()}")
+        raise RuntimeError(f"altas_dist: rsync to {peer} failed: {r.stderr.strip()}")
 
 
 class PeerProcess:
     """Starts follower Python script on `peer`, waits until listening on `port`, always cleans up."""
 
-    def __init__(self, peer, root, script_rel, args=(), port=DEFAULT_PORT, log="/tmp/athena-peer.log"):
+    def __init__(self, peer, root, script_rel, args=(), port=DEFAULT_PORT, log="/tmp/altas-peer.log"):
         self.peer = peer
         self.root = root
         self.script_rel = script_rel
         self.args = list(args)
         self.port = port
         self.log = log
-        self.pidfile = f"/tmp/athena-peer-{int(port)}.pid"
+        self.pidfile = f"/tmp/altas-peer-{int(port)}.pid"
 
     def __enter__(self):
         sync_repo(self.peer, self.root)
@@ -767,7 +767,7 @@ class PeerProcess:
         env_fwd = " ".join(
             f"{k}={shlex.quote(v)}"
             for k, v in sorted(os.environ.items())
-            if k.startswith("ATHENA_") and k not in ("ATHENA_PEER", "ATHENA_PEER2")
+            if k.startswith("ALTAS_") and k not in ("ALTAS_PEER", "ALTAS_PEER2")
         )
         env_pfx = f"env {env_fwd} " if env_fwd else ""
         launch = (
@@ -777,7 +777,7 @@ class PeerProcess:
         )
         r = ssh_run(self.peer, launch)
         if r.returncode != 0:
-            raise RuntimeError(f"athena_dist: failed to launch peer on {self.peer}: {r.stderr.strip()}")
+            raise RuntimeError(f"altas_dist: failed to launch peer on {self.peer}: {r.stderr.strip()}")
 
         wait = (
             f"PID=$(cat {shlex.quote(self.pidfile)} 2>/dev/null); "
@@ -794,7 +794,7 @@ class PeerProcess:
         if w.returncode != 0:
             tail = ssh_run(self.peer, f"tail -20 {shlex.quote(self.log)} 2>/dev/null || true").stdout.strip()
             self.stop()
-            raise RuntimeError(f"athena_dist: peer {self.peer} did not open port {self.port}:\n{tail}")
+            raise RuntimeError(f"altas_dist: peer {self.peer} did not open port {self.port}:\n{tail}")
         return self
 
     def stop(self):
