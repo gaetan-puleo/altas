@@ -273,6 +273,22 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
 | **Fast A (cold-skip + BG, DSpark exact)** | `ATHENA_FAST_COLD_SKIP=1 MIN_HITS=0 BG=1` | **`24,90 tok/s`** | **`26,27 tok/s` (+54 %)** | `47,7 GB` (0 stall decode) | Français technique propre (289 skips T1 → 108 T6, BG réchauffe le cache) |
 | **Fast B (0 read decode + boost 1.8)** | `... BG=0 SPEC_BOOST=1.8 PCUM=0.05` | **`28,57 tok/s`** (pics `31,99`) | **`30,09 tok/s` (+76 %)** | **`16,7 GB` (−64 %)** | Coquilles orthographiques observées sans le garde-fou `p_d >= 0.25*p_max` (garde-fou ajouté ensuite) |
 
+#### 3.5.6 Top-1 Teacher-Forcing (lossy vs exact, 192 positions à froid, `T=0.0` direct `:10001`)
+3 prompts distincts (prose FR, code Python Dijkstra, physique relativiste), 64 tokens chacun, redémarrage à froid entre modes :
+
+| Mode | Top-1 Teacher-Forcing | Prose FR | Code Python | Maths/Phys | Préfixe libre identique | Skips / BG warm |
+|---|---:|---:|---:|---:|---:|---:|
+| **EXACT (référence `step` vs `verify`)** | **99,48 %** (`191/192`) | 100,0 % | 100,0 % | 98,4 % | `64 / 64 / 64` | `0 / 0` |
+| **FAST_A_SAFE** (`MAX_W=0.30 MIN_HITS=1 BG=1`) | **97,92 %** (`188/192`, `−1,56 pt`) | 98,4 % | 98,4 % | 96,9 % | `47 / 53 / 10` | `601 / 566` |
+| **FAST_A** (`MIN_HITS=0 BG=1`) | **96,88 %** (`186/192`, `−2,60 pt`) | 100,0 % | 96,9 % | 93,8 % | `47 / 48 / 10` | `1 047 / 704` |
+| **FAST_B_NOBG** (`MIN_HITS=0 BG=0`) | **95,83 %** (`184/192`, `−3,65 pt`) | 93,8 % | 96,9 % | 96,9 % | `1 / 15 / 15` | `8 162 / 0` |
+
+#### 3.5.7 Dernière passe lossless (`gr_attn_full`, `dspark k_cap`, `cache=108/preload=106`, `pcum=0.08`)
+- **Attention PM4 fusionnée (`gr_attn_full` dans `verify.py` via `k_rope_multi`)** : `attn` CPU **`2,5 ms → 0,60 ms`** (`−1,9 ms/step`, 100 % bit-exact : `191/192` Top-1, `64/64` préfixe identique). `BOTH_WARM wall` : `K=2` **`68,6 → 58,2 ms`**, `K=3` **`78,7 → 65,9 ms`**, `K=4` **`81,7 → 77,0 ms`**.
+- **Test A/B `ATHENA_STRIPE_MIN`** (`8192` 2-rail vs `65536` 1-rail) : 2 rails légèrement meilleurs (`29,53` vs `28,98 tok/s` greedy) → défaut `8192` conservé.
+- **DSpark `k_cap`** réduit de `256 → max(64, top_k)` (4× moins d'octets USB4 par position de draft).
+- **`--cache-gb 108 --preload-gb 106` + `ATHENA_MIN_FREE_GB=3.5` + `ATHENA_DSPARK_PCUM=0.08`** : `6 112` experts/rang (**79,6 %** des 15 360 experts résidents en RAM, `MemAvailable` `3,8 / 3,5 Go`, 0 swap). Sur 6 tours × 256 tok (`T=1.0`, médecine) : **chaque tour > 20 tok/s dès le tour 1** (`20,09` au T1, moy. `20,61 tok/s`, **`0` reread**, `13,31 GB` au T1 vs `16,3–18,3 GB` avant).
+
 ---
 
 ## 4. Papiers DeepSeek-V4 / V4.1 / CED / Engram / DSpark

@@ -509,7 +509,7 @@ class DSparkDrafter:
         cum_p = 1.0
         do_samp = (temperature > 0.0)
         d_rng = np.random.default_rng(int(draft_seed)) if do_samp else None
-        k_cap = 256
+        k_cap = max(64, min(256, int(top_k))) if (do_samp and top_k > 0) else 256
         delta_q = 14.0 * max(1.0, float(temperature)) if do_samp else 14.0
         for bi in range(min(B, max_k)):
             mk_e = mk0 if bi == 0 else (self.mk_embed_u16[prev_tok].astype(np.uint32) << 16).view(np.float32)

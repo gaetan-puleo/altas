@@ -170,6 +170,9 @@ class VerifyRunner:
             self._pf_pred_w = g.alloc((K, n_act), np.float32, MEM_CACHED)
             self._pf_pred_e_mv = memoryview(self._pf_pred_e).cast("B")
 
+        self.pos_buf = g.alloc(K, np.uint32, MEM_CACHED)
+        self._pos_buf_mv = memoryview(self.pos_buf).cast("B")
+        self._comp_layers = [L_i for L_i, d_i in enumerate(model.layers) if d_i["has_comp"]]
         self._graphs = {}
         self._hot_owner_py = [model.hot_owner[L].tolist() for L in range(hp["n_layers"])] if getattr(model, "hot_owner", None) is not None else None
 
@@ -345,51 +348,95 @@ class VerifyRunner:
         blk = (32 * ((k + 511) // 512), 1, 1)
         self.g.launch(kn, grid, blk, [w, x_buf, y_buf, rows, k, xs, ys if ys is not None else rows] + list(range(K)))
 
-    def _build_graphs(self, K):
-        """Record PM4 Graphs per layer + head Graph for token count K."""
-        if K in self._graphs:
-            return self._graphs[K]
+    def _build_graphs(self, K, fast_ctx=True):
+        """Record PM4 Graphs per layer + head Graph for token count K & context regime.
+        Fuses ALL attention dispatches (HC_attn + QKV + RoPE + KV copy + 2-KV sparse attn + inv RoPE + Wo + bf16)
+        into 1 single PM4 graph (`gr_attn_full`) for the 32 non-compressor/non-indexer layers, and fuses
+        RoPE/copy into gr1 and sparse_attn/inv_RoPE into gr2 for the 4-8 compressor/indexer layers!"""
         m = self.m; g = self.g; hp = m.hp
+        ckv_key = tuple(id(m.layers[cL]["comp_kv_cache"]) for cL in self._comp_layers)
+        gkey = (K, bool(fast_ctx), ckv_key)
+        if gkey in self._graphs:
+            return self._graphs[gkey]
         dim, hd, inter, hc = hp["dim"], hp["head_dim"], hp["moe_inter"], hp["hc"]
         ql = hp["q_lora"]; R, W = m.rank, m.world
+        lnh, win = m.local_nh, hp["window"]
+        split_at = win + self.win_ext
         lim_bits = _fbits(hp["swiglu_limit"])
         eps_bits = _fbits(hp["norm_eps"])
         hc_eps_bits = _fbits(hp["hc_eps"])
         rt_sc_bits = _fbits(hp["route_scale"])
+        attn_scale = _fbits(hd ** -0.5)
         n_k = K * dim
         layer_grs = []
+        cur_ckv = None
 
         for L, d in enumerate(m.layers):
-            # Graph 1: (optional k_hc_mean on L=37..39!) + HC_attn + Sinkhorn + attn_norm + wq_a/wkv + q_norm/kv_norm + wq_b
-            g.graph_begin()
-            if L in (37, 38, 39):
-                g.launch("k_hc_mean", ((dim + 255) // 256, K, 1), (256, 1, 1), [self.h0, self.cap_h[L - 37], dim])
-            g.launch(f"k_f32_gemv_sk8_t{K}", (24, 8, 1), (128, 1, 1), [d["hc_attn_fn"], self.h0, self.hc_part, 24, hc * dim])
-            g.launch("k_vec_ss_batch", (K, 1, 1), (256, 1, 1), [self.h0, self.rsq, hc * dim, eps_bits])
-            g.launch("k_hc_batch_pre", ((dim + 255) // 256, K, 1), (256, 1, 1), [self.h0, self.pre0, self.x, dim])
-            g.barrier()
-            g.launch("k_hc_sinkhorn_sk8", (K, 1, 1), (32, 1, 1),
-                     [self.hc_part, self.rsq, d["hc_attn_scale"], d["hc_attn_base"], self.pre1, self.post, self.comb, hc_eps_bits])
-            g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.x, d["attn_norm"], self.xn, dim, eps_bits])
-            g.barrier()
-            self._fp8_k(d["wq_a"], self.xn, self.qr, K)
-            self._fp8_k(d["wkv"], self.xn, self.kv1, K)
-            g.barrier()
-            g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.qr, d["q_norm"], self.qrn, ql, eps_bits])
-            g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.kv1, d["kv_norm"], self.kv1n, hd, eps_bits])
-            g.barrier()
-            self._fp8_k(d["wq_b"], self.qrn, self.q, K)
-            gr1 = g.graph_end()
+            ratio = d["ratio"]; use_cmp = ratio > 0
+            ct, st = m.rope_cmp if use_cmp else m.rope_win
+            if d["has_comp"]:
+                cur_ckv = d["comp_kv_cache"]
+            ckv_ptr = cur_ckv if (use_cmp and cur_ckv is not None) else d["win_kv"]
+            if ratio == 0:
+                ix_b, ni_b = self.idxs_r0, self.n_idxs_r0
+            elif fast_ctx and ratio > 1:
+                ix_b, ni_b = self.idxs_r2, self.n_idxs_r2
+            else:
+                ix_b, ni_b = self.idxs_r1, self.n_idxs_r1
 
-            # Graph 2: wo_a (grouped!) + wo_b + fused k_f32_to_bf16 for AR1!
-            g.graph_begin()
-            self._fp8_k(d["wo_a"], self.ao, self.woa, K, grouped=True)
-            g.barrier()
-            self._fp8_k(d["wo_b"], self.woa, self.sub, K, grouped=False)
-            if W > 1:
+            need_mid = bool(d["has_comp"] or (d["has_idx"] and not fast_ctx))
+
+            def _emit_pre():
+                if L in (37, 38, 39):
+                    g.launch("k_hc_mean", ((dim + 255) // 256, K, 1), (256, 1, 1), [self.h0, self.cap_h[L - 37], dim])
+                g.launch(f"k_f32_gemv_sk8_t{K}", (24, 8, 1), (128, 1, 1), [d["hc_attn_fn"], self.h0, self.hc_part, 24, hc * dim])
+                g.launch("k_vec_ss_batch", (K, 1, 1), (256, 1, 1), [self.h0, self.rsq, hc * dim, eps_bits])
+                g.launch("k_hc_batch_pre", ((dim + 255) // 256, K, 1), (256, 1, 1), [self.h0, self.pre0, self.x, dim])
                 g.barrier()
-                g.launch("k_f32_to_bf16", ((n_k + 511) // 512, 1, 1), (256, 1, 1), [self.sub, self.tx_bf16, n_k])
-            gr2 = g.graph_end()
+                g.launch("k_hc_sinkhorn_sk8", (K, 1, 1), (32, 1, 1),
+                         [self.hc_part, self.rsq, d["hc_attn_scale"], d["hc_attn_base"], self.pre1, self.post, self.comb, hc_eps_bits])
+                g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.x, d["attn_norm"], self.xn, dim, eps_bits])
+                g.barrier()
+                self._fp8_k(d["wq_a"], self.xn, self.qr, K)
+                self._fp8_k(d["wkv"], self.xn, self.kv1, K)
+                g.barrier()
+                g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.qr, d["q_norm"], self.qrn, ql, eps_bits])
+                g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.kv1, d["kv_norm"], self.kv1n, hd, eps_bits])
+                g.barrier()
+                self._fp8_k(d["wq_b"], self.qrn, self.q, K)
+                g.barrier()
+                g.launch("k_rope_multi", (1, K, 1), (32, 1, 1), [self.kv1n, ct, st, 1, hd, hp["rope_dim"], self.pos_buf, 0])
+                g.launch("k_rope_multi", (lnh, K, 1), (32, 1, 1), [self.q, ct, st, lnh, hd, hp["rope_dim"], self.pos_buf, 0])
+                g.barrier()
+                g.launch("k_copy_slot_batch", (2, K, 1), (256, 1, 1), [self.kv1n, d["win_kv"], win, 0x7fffffff, hd])
+
+            def _emit_post():
+                g.barrier()
+                g.launch("k_sparse_attn_2kv_batch", (lnh, K, 1), (256, 1, 1),
+                         [self.q, d["win_kv"], ckv_ptr, d["attn_sink"], ix_b, ni_b, self.ao, lnh, self.idx_stride, split_at, attn_scale])
+                g.barrier()
+                g.launch("k_rope_multi", (lnh, K, 1), (32, 1, 1), [self.ao, ct, st, lnh, hd, hp["rope_dim"], self.pos_buf, 1])
+                g.barrier()
+                self._fp8_k(d["wo_a"], self.ao, self.woa, K, grouped=True)
+                g.barrier()
+                self._fp8_k(d["wo_b"], self.woa, self.sub, K, grouped=False)
+                if W > 1:
+                    g.barrier()
+                    g.launch("k_f32_to_bf16", ((n_k + 511) // 512, 1, 1), (256, 1, 1), [self.sub, self.tx_bf16, n_k])
+
+            if not need_mid:
+                g.graph_begin()
+                _emit_pre()
+                _emit_post()
+                gr1 = g.graph_end()
+                gr2 = None
+            else:
+                g.graph_begin()
+                _emit_pre()
+                gr1 = g.graph_end()
+                g.graph_begin()
+                _emit_post()
+                gr2 = g.graph_end()
 
             # Graph 3a: Fused k_hc_batch_post_bf16 + HC_ffn + Sinkhorn + ffn_norm + gate_tK + GPU k_router_top6_batch!
             g.graph_begin()
@@ -457,7 +504,7 @@ class VerifyRunner:
                  [m.head_w, self.xn, self.logits, m.local_vocab, dim])
         gr_head = g.graph_end()
 
-        self._graphs[K] = (layer_grs, gr_head)
+        self._graphs[gkey] = (layer_grs, gr_head)
         return layer_grs, gr_head
 
     def _assign_distinct_balanced(self, L, all_eids_sorted):
@@ -503,10 +550,11 @@ class VerifyRunner:
         split_at = win + self.win_ext
         lim_bits = _fbits(hp["swiglu_limit"])
         attn_scale = _fbits(hd ** -0.5)
-        layer_grs, gr_head = self._build_graphs(K)
+        fast_ctx = (pos0 + K <= hp["index_topk"])
+        layer_grs, gr_head = self._build_graphs(K, fast_ctx=fast_ctx)
         nb_ar = K * dim * 2
         tx_ar = self._tx_mv[:nb_ar]; rx_ar = self._rx_mv[:nb_ar]
-        fast_ctx = (pos0 + K <= hp["index_topk"])
+        struct.pack_into(f"<{K}I", self._pos_buf_mv, 0, *(pos0 + ti for ti in range(K)))
 
         # Snapshot ratio=2 compressor staging buffers so commit() can restore exact state on rejection
         st_bak = {L: (m.layers[L]["comp_kv_st"].copy(), m.layers[L]["comp_sc_st"].copy()) for L in self._comp_r2_layers}
@@ -614,19 +662,12 @@ class VerifyRunner:
                     self.h0[ti] = h_np + gate[:, None] * val[None, :]
                 T["engram"] += time.perf_counter() - t0
 
-            # 1. PM4 Graph 1 + Batched RoPE + Batched KV copy!
+            # 1. Fused Attention PM4 Graph (1 single kick on 32 layers; gr1 -> comp/idx -> gr2 on 4-8 layers!)
             t0 = time.perf_counter()
             ratio = d["ratio"]; use_cmp = ratio > 0
-            ct, st = m.rope_cmp if use_cmp else m.rope_win
             g.graph_launch(gr1)
-            g.barrier()
-            g.launch("k_rope_batch", (1, K, 1), (32, 1, 1), [self.kv1n, ct, st, 1, hd, hp["rope_dim"], pos0, 0])
-            g.launch("k_rope_batch", (lnh, K, 1), (32, 1, 1), [self.q, ct, st, lnh, hd, hp["rope_dim"], pos0, 0])
-            g.barrier()
-            g.launch("k_copy_slot_batch", (2, K, 1), (256, 1, 1), [self.kv1n, d["win_kv"], win, 0x7fffffff, hd])
-
-            # Compressor & Batched K-token Indexer (1 g.finish() per indexer layer + comp_len <= 512 fast path!)
-            if d["has_comp"] or (d["has_idx"] and not fast_ctx):
+            if gr2 is not None:
+                # Compressor & Batched K-token Indexer (1 g.finish() per indexer layer + comp_len <= 512 fast path!)
                 tc0 = time.perf_counter()
                 if d["has_comp"]:
                     for ti in range(K):
@@ -761,29 +802,7 @@ class VerifyRunner:
                                 self.idxs_r1[ti, nw:nw + len(sel)] = sel + split_at
                                 self.n_idxs_r1[ti] = nw + len(sel)
                 T["comp_idx"] += time.perf_counter() - tc0
-
-            # 1-DISPATCH BATCHED K-TOKEN 2-KV SPARSE ATTENTION!
-            g.barrier()
-            ckv_ptr = shared_comp_kv if shared_comp_kv is not None else d["win_kv"]
-            if fast_ctx:
-                if ratio == 0:
-                    ix_b, ni_b = self.idxs_r0, self.n_idxs_r0
-                elif ratio == 1:
-                    ix_b, ni_b = self.idxs_r1, self.n_idxs_r1
-                else:
-                    ix_b, ni_b = self.idxs_r2, self.n_idxs_r2
-            else:
-                if ratio == 0:
-                    ix_b, ni_b = self.idxs_r0, self.n_idxs_r0
-                else:
-                    ix_b, ni_b = self.idxs_r1, self.n_idxs_r1
-            g.launch("k_sparse_attn_2kv_batch", (lnh, K, 1), (256, 1, 1),
-                     [self.q, d["win_kv"], ckv_ptr, d["attn_sink"], ix_b, ni_b, self.ao, lnh, self.idx_stride, split_at, attn_scale])
-            g.barrier()
-
-            g.launch("k_rope_batch", (lnh, K, 1), (32, 1, 1), [self.ao, ct, st, lnh, hd, hp["rope_dim"], pos0, 1])
-            g.barrier()
-            g.graph_launch(gr2)
+                g.graph_launch(gr2)
             T["attn"] += time.perf_counter() - t0
 
             # AR1: zero-header exchange_raw!

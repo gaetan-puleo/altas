@@ -33,6 +33,7 @@ USB4_RAILS = os.environ.get("ATHENA_USB4_RAILS")                        # "1" or
 SO_BUSY_POLL = 46          # Linux SOL_SOCKET option (cuts direct Thunderbolt RTT from ~240 us to ~40 us)
 TCP_QUICKACK = 12          # Linux IPPROTO_TCP option
 SPLIT_MIN_BYTES = 131072    # use threaded full-duplex above 128 KiB (safe under default Linux 208 KiB wmem_max)
+STRIPE_MIN_BYTES = int(os.environ.get("ATHENA_STRIPE_MIN", "8192"))  # min payload to stripe across 2 cables
 
 _HDR = struct.Struct("<III")  # (magic, tag, nbytes)
 _MAGIC = 0x31345441           # "AT41"
@@ -416,7 +417,7 @@ class Link:
         n = len(tx_mv)
         if len(rx_mv) != n:
             raise ValueError(f"athena_dist: exchange_raw size mismatch ({n} != {len(rx_mv)})")
-        if len(self.data) >= 2 and n >= 8192 and n < SPLIT_MIN_BYTES * 2:
+        if len(self.data) >= 2 and n >= STRIPE_MIN_BYTES and n < SPLIT_MIN_BYTES * 2:
             mid = (n // 2) & ~63
             s0, s1 = self.data[0], self.data[1]
             s0.sendall(tx_mv[:mid])
@@ -476,7 +477,7 @@ class Link:
         if len(rx_mv) != n:
             raise ValueError(f"athena_dist: exchange_bytes size mismatch ({n} != {len(rx_mv)})")
         # Zero-thread fast path: <= 128 KiB per socket fits in kernel buffers without blocking!
-        if len(self.data) >= 2 and n >= 8192 and n < SPLIT_MIN_BYTES * 2:
+        if len(self.data) >= 2 and n >= STRIPE_MIN_BYTES and n < SPLIT_MIN_BYTES * 2:
             mid = (n // 2) & ~63
             s0, s1 = self.data[0], self.data[1]
             _send_frame(s0, tag, tx_mv[:mid])
