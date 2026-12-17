@@ -1629,7 +1629,7 @@ class BatchDecodeRunner:
         lnh, win = m.local_nh, hp["window"]
         lim_bits = _fbits(hp["swiglu_limit"])
         attn_scale = _fbits(hd ** -0.5)
-        layer_grs, gr_head = vf._build_graphs(B)
+        layer_grs, gr_head = vf._build_graphs(B, fused_attn=False)
         if any_sample:
             gr_head = self._get_head_samp(B)
 

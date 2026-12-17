@@ -381,14 +381,14 @@ class VerifyRunner:
         blk = (32 * ((k + 511) // 512), 1, 1)
         self.g.launch(kn, grid, blk, [w, x_buf, y_buf, rows, k, xs, ys if ys is not None else rows] + list(range(K)))
 
-    def _build_graphs(self, K, fast_ctx=True):
+    def _build_graphs(self, K, fast_ctx=True, fused_attn=True):
         """Record PM4 Graphs per layer + head Graph for token count K & context regime.
-        Fuses ALL attention dispatches (HC_attn + QKV + RoPE + KV copy + 2-KV sparse attn + inv RoPE + Wo + bf16)
-        into 1 single PM4 graph (`gr_attn_full`) for the 32 non-compressor/non-indexer layers, and fuses
-        RoPE/copy into gr1 and sparse_attn/inv_RoPE into gr2 for the 4-8 compressor/indexer layers!"""
+        When fused_attn=True (VerifyRunner), fuses ALL attention dispatches (HC_attn + QKV + RoPE + KV copy +
+        2-KV sparse attn + inv RoPE + Wo + bf16) into 1 single PM4 graph (`gr_attn_full`) for the 32 non-comp/idx layers.
+        When fused_attn=False (BatchRunner B>=2 multi-slot), keeps gr1 (pre-RoPE) and gr2 (Wo+bf16) split."""
         m = self.m; g = self.g; hp = m.hp
         ckv_key = tuple(id(m.layers[cL]["comp_kv_cache"]) for cL in self._comp_layers)
-        gkey = (K, bool(fast_ctx), ckv_key)
+        gkey = (K, bool(fast_ctx), bool(fused_attn), ckv_key)
         if gkey in self._graphs:
             return self._graphs[gkey]
         dim, hd, inter, hc = hp["dim"], hp["head_dim"], hp["moe_inter"], hp["hc"]
@@ -437,19 +437,21 @@ class VerifyRunner:
                 g.launch("k_rmsnorm", (K, 1, 1), (256, 1, 1), [self.kv1, d["kv_norm"], self.kv1n, hd, eps_bits])
                 g.barrier()
                 self._fp8_k(d["wq_b"], self.qrn, self.q, K)
-                g.barrier()
-                g.launch("k_rope_multi", (1, K, 1), (32, 1, 1), [self.kv1n, ct, st, 1, hd, hp["rope_dim"], self.pos_buf, 0])
-                g.launch("k_rope_multi", (lnh, K, 1), (32, 1, 1), [self.q, ct, st, lnh, hd, hp["rope_dim"], self.pos_buf, 0])
-                g.barrier()
-                g.launch("k_copy_slot_batch", (2, K, 1), (256, 1, 1), [self.kv1n, d["win_kv"], win, 0x7fffffff, hd])
+                if fused_attn:
+                    g.barrier()
+                    g.launch("k_rope_multi", (1, K, 1), (32, 1, 1), [self.kv1n, ct, st, 1, hd, hp["rope_dim"], self.pos_buf, 0])
+                    g.launch("k_rope_multi", (lnh, K, 1), (32, 1, 1), [self.q, ct, st, lnh, hd, hp["rope_dim"], self.pos_buf, 0])
+                    g.barrier()
+                    g.launch("k_copy_slot_batch", (2, K, 1), (256, 1, 1), [self.kv1n, d["win_kv"], win, 0x7fffffff, hd])
 
             def _emit_post():
-                g.barrier()
-                g.launch("k_sparse_attn_2kv_batch", (lnh, K, 1), (256, 1, 1),
-                         [self.q, d["win_kv"], ckv_ptr, d["attn_sink"], ix_b, ni_b, self.ao, lnh, self.idx_stride, split_at, attn_scale])
-                g.barrier()
-                g.launch("k_rope_multi", (lnh, K, 1), (32, 1, 1), [self.ao, ct, st, lnh, hd, hp["rope_dim"], self.pos_buf, 1])
-                g.barrier()
+                if fused_attn:
+                    g.barrier()
+                    g.launch("k_sparse_attn_2kv_batch", (lnh, K, 1), (256, 1, 1),
+                             [self.q, d["win_kv"], ckv_ptr, d["attn_sink"], ix_b, ni_b, self.ao, lnh, self.idx_stride, split_at, attn_scale])
+                    g.barrier()
+                    g.launch("k_rope_multi", (lnh, K, 1), (32, 1, 1), [self.ao, ct, st, lnh, hd, hp["rope_dim"], self.pos_buf, 1])
+                    g.barrier()
                 self._fp8_k(d["wo_a"], self.ao, self.woa, K, grouped=True)
                 g.barrier()
                 self._fp8_k(d["wo_b"], self.woa, self.sub, K, grouped=False)
@@ -457,7 +459,7 @@ class VerifyRunner:
                     g.barrier()
                     g.launch("k_f32_to_bf16", ((n_k + 511) // 512, 1, 1), (256, 1, 1), [self.sub, self.tx_bf16, n_k])
 
-            if not need_mid:
+            if fused_attn and not need_mid:
                 g.graph_begin()
                 _emit_pre()
                 _emit_post()
