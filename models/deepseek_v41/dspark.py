@@ -1112,15 +1112,18 @@ class SpecPilot:
         return best_k
 
     def observe_step(self, ms, had_miss=False):
-        if not had_miss:
-            self.t_step = 0.85 * self.t_step + 0.15 * ms
+        # Track real step latency (including SSD cold-miss stalls) with a gentler EMA on miss,
+        # so K selection stays optimal instead of using stale warm-only timings.
+        a = 0.15 if not had_miss else 0.08
+        self.t_step = (1.0 - a) * self.t_step + a * ms
 
     def observe_draft(self, ms):
         self.t_draft = 0.85 * self.t_draft + 0.15 * ms
 
     def observe_verify(self, K, ms, confs, acc, had_miss=False):
-        if not had_miss and K in self.t_ver:
-            self.t_ver[K] = 0.85 * self.t_ver[K] + 0.15 * ms
+        if K in self.t_ver:
+            a = 0.15 if not had_miss else 0.08
+            self.t_ver[K] = (1.0 - a) * self.t_ver[K] + a * ms
         for i in range(min(len(confs), K - 1)):
             b = self._bucket(confs[i])
             self.stats[i][b][1] += 1.0

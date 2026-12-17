@@ -103,6 +103,7 @@ CMD_STEP_MULTI_PF = 22
 CMD_PREFILL_FULL = 23
 CMD_DSPARK_DRAFT_SAMP = 24
 CMD_READY = 25
+CMD_PREFILL_CONT = 26
 DEFAULT_WEIGHTS = os.environ.get("DS41_MODEL", os.path.expanduser("~/models/DeepSeek-V4.1-Flash-1214"))
 BUILD_DIR = os.path.join(ROOT, "build", "models", "deepseek_v41")
 
@@ -2834,6 +2835,11 @@ class DeepSeekV41:
                 self.greedy_token(logits)
                 if op != CMD_PREFILL_DSPARK:
                     self._release_prefill_scratch()
+            elif op == CMD_PREFILL_CONT:
+                n, feed_from, feed_ds = struct.unpack_from("<iii", payload, 0)
+                ids = list(struct.unpack_from(f"<{n}i", payload, 12))
+                from batch import continue_native_prefill
+                continue_native_prefill(self, self._srv_batch, ids, feed_from=feed_from, feed_ds=bool(feed_ds))
             elif op == CMD_SNAP_SAVE:
                 self.save_snapshot()
             elif op == CMD_SNAP_RESTORE:

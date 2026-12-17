@@ -7,7 +7,7 @@ Implements the model-agnostic `athena_serve` adapter contract for DeepSeek-V4.1-
                         k_sparse_attn_2kv_multi, k_head_i6_s1_t{B}, k_argmax_batch)!
   - DS41ServeAdapter  : plugs into athena_serve.ContinuousScheduler + RadixPrefixCache (B=1 -> DSpark, B>=2 -> BatchDecodeRunner).
 """
-import copy, struct, sys, time
+import copy, os, struct, sys, time
 import numpy as np
 from athena_kfd import MEM_CACHED
 from engram import EngramHasher
@@ -1952,6 +1952,54 @@ class BatchDecodeRunner:
         return vf.logits[:B]
 
 
+def continue_native_prefill(m, batch_runner, token_ids, feed_from=0, feed_ds=False):
+    """Batched continuation prefill (N=2..64 tokens) on the model's native active KV state.
+    Replaces 6-token VerifyRunner chunks for cached-prefix extensions: one shared-weight
+    multi-token pass instead of ceil(N/6) passes (fewer dense reads and fewer read stalls),
+    with exact same KV/engram/DSpark state updates."""
+    N = len(token_ids)
+    assert 2 <= N <= 64
+    hp = m.hp; win = hp["window"]
+    batch_runner._ensure_medium()
+    sl = getattr(batch_runner, "_native_cont_slot", None)
+    if sl is None:
+        sl = DS41KVSlot(m, -1, share_native=True)
+        batch_runner._native_cont_slot = sl
+    sl.m = m
+    sl.engram = m.engram_hasher
+    cap_seq = m.max_seq
+    for L, d in enumerate(m.layers):
+        if d["has_comp"]:
+            sl.comp_kv[L] = d["comp_kv_cache"]
+            sl.idx_k[L] = d["idx_k_cache"]
+            sl.idx_ks[L] = d["idx_ks_cache"]
+            if d["ratio"] > 1:
+                sl.comp_kv_st[L] = d["comp_kv_st"]
+                sl.comp_sc_st[L] = d["comp_sc_st"]
+            cap_seq = min(cap_seq, d["comp_kv_cap"] * d["ratio"])
+    sl.cap_seq = cap_seq
+    pos0 = m.pos
+    sl.pos = pos0
+    tok_pos = [pos0 + i for i in range(N)]
+    batch_runner._step_tokens_medium([sl] * N, token_ids, tok_pos,
+                                     any_sample=False, capture_h=True, stage_win=True)
+    # Commit staged causal-window rows to their ring positions (N <= 64 < win=128 -> distinct).
+    idx = [(pos0 + j) & (win - 1) for j in range(N)]
+    for L, _d in enumerate(m.layers):
+        sl.win_kv[L][idx] = sl.win_kv[L][win:win + N]
+    if feed_ds and m.dspark is not None and m.dspark.loaded and feed_from < N:
+        cap_h = batch_runner.md_cap_h
+        k = N - feed_from
+        if k == 1:
+            m.dspark.feed_main(cap_h[0][feed_from], cap_h[1][feed_from], cap_h[2][feed_from], pos0 + feed_from)
+        else:
+            m.dspark.feed_main_k(cap_h[0][feed_from:N], cap_h[1][feed_from:N], cap_h[2][feed_from:N],
+                                 k, pos0 + feed_from)
+    m.pos = pos0 + N
+    m._kv_tokens.extend(token_ids)
+    return m.pos
+
+
 class DS41ServeAdapter:
     """Connects DeepSeekV41 to the model-agnostic athena_serve.ContinuousScheduler."""
 
@@ -2069,7 +2117,7 @@ class DS41ServeAdapter:
     def prefill_slot(self, sid, token_ids, cached_len, req):
         from model import (
             CMD_STEP, CMD_STEP_FULL, CMD_STEP_MULTI, CMD_STEP_MULTI_PF, CMD_REWIND,
-            CMD_PREFILL, CMD_PREFILL_DSPARK, CMD_CED_DSPARK_SEED,
+            CMD_PREFILL, CMD_PREFILL_DSPARK, CMD_CED_DSPARK_SEED, CMD_PREFILL_CONT,
             CMD_DSPARK_FEED, CMD_DSPARK_FEED_K,
         )
         m = self.m
@@ -2107,7 +2155,20 @@ class DS41ServeAdapter:
         else:
             cur = cached_len
             cone0 = max(0, n_ids - 128)
+            cont_max = min(64, max(0, int(os.environ.get("ATHENA_PREFILL_CONT_MAX", "64"))))
             while cur < snap_target:
+                remain = snap_target - cur
+                if cont_max >= 7 and remain >= 7:
+                    n_cont = min(cont_max, remain)
+                    seq = token_ids[cur:cur + n_cont]
+                    feed_from = max(0, cone0 - cur)
+                    if m.world > 1:
+                        m.link.send_cmd(CMD_PREFILL_CONT, f"<iii{n_cont}i", n_cont, feed_from,
+                                        1 if use_ds else 0, *seq)
+                    continue_native_prefill(m, self.batch_runner, seq, feed_from=feed_from,
+                                            feed_ds=use_ds)
+                    cur += n_cont
+                    continue
                 ck = min(m._vf_runner.max_k if m._vf_runner is not None else 6, snap_target - cur)
                 if ck >= 2 and m._vf_runner is not None:
                     seq = token_ids[cur:cur + ck]; pos0 = m.pos
@@ -2295,6 +2356,13 @@ class DS41ServeAdapter:
         vf.commit(new_pos)
         if m.world > 1: m.link.send_cmd(CMD_REWIND, "<i", new_pos)
         m._kv_tokens.extend(em_kv)
+        st = getattr(m, "_spec_kstats", None)
+        if st is None:
+            st = [[0, 0] for _ in range(8)]
+            m._spec_kstats = st
+        if K < 8:
+            st[K][0] += 1
+            st[K][1] += len(em_kv)
         return em_kv, nxt_pred
 
     def step_batch(self, slot_ids, token_ids, reqs):

@@ -125,6 +125,11 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
                 if path == "/health":
                     st = scheduler.stats()
                     ok = st.get("scheduler_alive", True)
+                    spec = {}
+                    sp = getattr(model, "_spec_pilot", None)
+                    if sp is not None:
+                        spec.update(t_step=sp.t_step, t_draft=sp.t_draft, t_ver=sp.t_ver)
+                    spec["kstats"] = getattr(model, "_spec_kstats", None)
                     self._json(200 if ok else 503, {
                         "status": "ok" if ok else "unhealthy", "model": model_name, "world": model.world,
                         "transport": transport if two_machines else "local",
@@ -136,6 +141,7 @@ def serve(model_name, host="127.0.0.1", port=8080, weights=None,
                             "size": len(getattr(model, "exp_cache", {})),
                             "max": getattr(model, "max_cached_experts", 0),
                         },
+                        "spec": spec,
                     })
                 elif path == "/v1/models":
                     self._json(200, {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "athena"}]})
