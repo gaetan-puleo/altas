@@ -310,6 +310,14 @@ class DeepSeekV41:
         lo, hi = h["data_offsets"]
         return np.frombuffer(mm, dtype=np.uint8, count=hi - lo, offset=base + lo), tuple(h["shape"]), h["dtype"]
 
+    def _trace_write(self, obj):
+        if not self._trace_dir:
+            return
+        if self._trace_fh is None:
+            os.makedirs(self._trace_dir, exist_ok=True)
+            self._trace_fh = open(os.path.join(self._trace_dir, f"rank{self.rank}.jsonl"), "w", buffering=1)
+        self._trace_fh.write(json.dumps(obj, separators=(",", ":")) + "\n")
+
     def _engram_weight_table(self, name):
         """Read-optimized Engram FP8 weight table via parallel scatter-gather pread (no 98 GB mmap)."""
         workers = int(os.environ.get("ATHENA_ENGRAM_WORKERS", "64"))
@@ -731,6 +739,8 @@ class DeepSeekV41:
         self._pf_keys = set()
         self._pf_rereads = 0
         self._pf_hits = 0
+        self._trace_dir = os.environ.get("ATHENA_TRACE_DIR", "")
+        self._trace_fh = None
         asym, asym_name = load_owners_asym(self.path, hp["n_layers"], hp["n_routed"])
         if asym is not None and self.world == 2:
             self.hot_owner = asym
@@ -1323,6 +1333,8 @@ class DeepSeekV41:
                 self._exp_freq[key] = 1
         gb = len(my_keys) * 17.93 / 1024.0
         dt = max(time.monotonic() - t0, 1e-6)
+        if self._trace_dir:
+            self._trace_write({"preload": [[int(L), int(e)] for L, e in my_keys], "max": int(self.max_cached_experts)})
         print(f"[rank {self.rank}] preloaded {len(my_keys)} hot experts ({gb:.1f} GiB at {gb/dt:.2f} GB/s)", file=sys.stderr, flush=True)
 
     def _evict_lfu_lru(self, pinned=None):
@@ -1431,6 +1443,10 @@ class DeepSeekV41:
         pinned = {(L, eid) for eid in eids}
         pf_tmp = None
         pf_tmp_i = 0
+        if self._trace_dir:
+            ev = [[int(e), int(counts[i]) if (counts is not None and i < len(counts)) else 0]
+                  for i, e in enumerate(eids)]
+            self._trace_write({"L": int(L), "pf": int(bool(is_prefill)), "e": ev})
         admit_set = set()
         budget = int(getattr(self, "_pf_admit_left", 0))
         if is_prefill and budget > 0:
