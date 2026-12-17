@@ -2281,7 +2281,8 @@ class DS41ServeAdapter:
                         confs = sl._gate.p[src][:len(pl)]
             if not take_lk:
                 src = "ds"
-                val_u = struct.unpack("<I", struct.pack("<f", -0.12))[0]
+                pcum_cfg = float(os.environ.get("ATHENA_DSPARK_PCUM", "0.12"))
+                val_u = struct.unpack("<I", struct.pack("<f", -pcum_cfg))[0]
                 pcum_f32 = -struct.unpack("<f", struct.pack("<I", val_u))[0]
                 if req.temperature > 0.0:
                     d_seed = int(rng.integers(0, (1 << 63) - 1)) if rng is not None else int(np.random.randint(0, (1 << 63) - 1))

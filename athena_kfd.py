@@ -119,12 +119,15 @@ def _reserve_va(size, align):
 
 
 class Kernel:
-    __slots__ = ("name", "pgm", "rsrc1", "rsrc2", "rsrc3", "lds", "kernarg_size", "kcp")
+    __slots__ = ("name", "pgm", "pgm_lo", "pgm_hi", "rsrc1", "rsrc2", "rsrc2_eff", "rsrc3", "lds", "kernarg_size", "kcp")
     def __init__(self, name, pgm, rsrc1, rsrc2, rsrc3, lds, kernarg_size, kcp):
         self.name = name
         self.pgm = pgm
+        self.pgm_lo = (pgm >> 8) & 0xffffffff
+        self.pgm_hi = (pgm >> 40) & 0xffffffff
         self.rsrc1 = rsrc1
         self.rsrc2 = rsrc2
+        self.rsrc2_eff = rsrc2 | (((lds + 511) // 512 if lds else 0) << 15)
         self.rsrc3 = rsrc3
         self.lds = lds
         self.kernarg_size = kernarg_size
@@ -691,28 +694,25 @@ class Gpu:
         if k.kcp & KCP_KERNARG_PTR:
             ud += [ka & 0xffffffff, ka >> 32]
 
-        rsrc2 = k.rsrc2 | (((k.lds + 511) // 512 if k.lds else 0) << 15)
+        rsrc2 = k.rsrc2_eff
         w = []
-        def set_sh(reg, vals):
-            w.append(pkt3(PKT3_SET_SH_REG, len(vals)))
-            w.append(reg - SH_REG_BASE)
-            w.extend(vals)
-
         st = self._state
         if not st or st[0] != k.pgm:
-            set_sh(R_COMPUTE_PGM_LO, [(k.pgm >> 8) & 0xffffffff, (k.pgm >> 40) & 0xffffffff])
+            w.extend((pkt3(PKT3_SET_SH_REG, 2), R_COMPUTE_PGM_LO - SH_REG_BASE, k.pgm_lo, k.pgm_hi))
         if not st or st[1] != k.rsrc1 or st[2] != rsrc2:
-            set_sh(R_COMPUTE_PGM_RSRC1, [k.rsrc1, rsrc2])
+            w.extend((pkt3(PKT3_SET_SH_REG, 2), R_COMPUTE_PGM_RSRC1 - SH_REG_BASE, k.rsrc1, rsrc2))
         if not st or st[3] != k.rsrc3:
-            set_sh(R_COMPUTE_PGM_RSRC3, [k.rsrc3])
+            w.extend((pkt3(PKT3_SET_SH_REG, 1), R_COMPUTE_PGM_RSRC3 - SH_REG_BASE, k.rsrc3))
         if not st:
-            set_sh(R_COMPUTE_RESOURCE_LIMITS, [0])
-            set_sh(R_COMPUTE_RESTART_X, [0, 0, 0])
+            w.extend((pkt3(PKT3_SET_SH_REG, 1), R_COMPUTE_RESOURCE_LIMITS - SH_REG_BASE, 0,
+                      pkt3(PKT3_SET_SH_REG, 3), R_COMPUTE_RESTART_X - SH_REG_BASE, 0, 0, 0))
         if ud:
-            set_sh(R_COMPUTE_USER_DATA_0, ud)
+            w.append(pkt3(PKT3_SET_SH_REG, len(ud)))
+            w.append(R_COMPUTE_USER_DATA_0 - SH_REG_BASE)
+            w.extend(ud)
         if not st or st[4:] != (bx, by, bz):
-            set_sh(R_COMPUTE_START_X, [0, 0, 0, bx, by, bz])
-        w += [pkt3(PKT3_DISPATCH_DIRECT, 3), gx, gy, gz, DISPATCH_INIT_W32]
+            w.extend((pkt3(PKT3_SET_SH_REG, 6), R_COMPUTE_START_X - SH_REG_BASE, 0, 0, 0, bx, by, bz))
+        w.extend((pkt3(PKT3_DISPATCH_DIRECT, 3), gx, gy, gz, DISPATCH_INIT_W32))
         self._emit(w)
         self._state = (k.pgm, k.rsrc1, rsrc2, k.rsrc3, bx, by, bz)
 

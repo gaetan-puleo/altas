@@ -171,6 +171,7 @@ class VerifyRunner:
             self._pf_pred_e_mv = memoryview(self._pf_pred_e).cast("B")
 
         self._graphs = {}
+        self._hot_owner_py = [model.hot_owner[L].tolist() for L in range(hp["n_layers"])] if getattr(model, "hot_owner", None) is not None else None
 
     def _pf_submit(self, target_L, preds_flat, K, n_act):
         """Submit bounded async NVMe prefetch for cold, own-rank experts predicted for target_L."""
@@ -465,11 +466,11 @@ class VerifyRunner:
         m = self.m
         if m.world == 1:
             return {e: 0 for e in all_eids_sorted}
-        ho = m.hot_owner[L]
+        ho = self._hot_owner_py[L] if self._hot_owner_py is not None else m.hot_owner[L]
         r0 = []; r1 = []
         free0 = []; free1 = []
         for e in all_eids_sorted:
-            p = int(ho[e])
+            p = ho[e]
             if p >= 0:
                 (r0 if p == 0 else r1).append(e)
             else:
