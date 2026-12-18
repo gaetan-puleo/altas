@@ -1,7 +1,7 @@
 # Prédiction, préchargement et cache des experts MoE pour Altas
 
 **Date :** 17 décembre 2026  
-**Contexte :** Altas (`/path/to/dev/altas`), déploiement 2 × Strix Halo (`leader` + `peer`) de `DeepSeek-V4.1-Flash-1214`, architecture CED/CSA2/Engram/DSpark.  
+**Contexte :** Altas, déploiement 2 × Strix Halo (leader + peer) de `DeepSeek-V4.1-Flash-1214`, architecture CED/CSA2/Engram/DSpark.
 **Contrainte principale :** toutes les optimisations doivent rester **lossless** (pas de quantification approximative, pas de changement du routage, pas de substitution d'experts, DSpark vérifié exactement à `temperature=1.0`, `top_p=1.0`).
 
 ---
@@ -43,8 +43,8 @@
 
 ### 2.1 Matériel et modèle
 
-- **2 machines** : `leader` (leader, `<ip>`) + `peer` (peer, `<ip>`).
-- Lien : `thunderbolt0` (`<ip>/24`) ; seul `thunderbolt0` est UP ; `thunderbolt1` DOWN.
+- **2 machines** : `leader` + `peer`.
+- Lien : `thunderbolt0` ; seul `thunderbolt0` est UP ; `thunderbolt1` DOWN.
 - Transport actif : **TCP** (`--transport tcp`) ; 20–60 Ko échangés en ~33–90 µs ; gros transferts ~2,1 GB/s (vs ~0,3 ms de relais USB4).
 - RAM physique = limite dure du cache : GTT ~123 GB / 133,14 GB quand cache ~6016 ; `MemAvailable` ~5–6 GB sans poids SP, ~1,4 GB avec poids SP cachés ; `ALTAS_MIN_FREE_GB=5.5`.
 - Modèle : **DeepSeek-V4.1-Flash-1214**, 40 couches, hidden 5120, **384 experts routés**, top-6 + 1 shared expert, `moe_inter=2304`, `scoring_func=sqrtsoftplus`, `topk_method=noaux_tc`, `routed_scaling_factor=1.5`, `norm_topk_prob=true`.
@@ -55,20 +55,20 @@
 
 ### 2.2 Configuration de service active
 
-`/path/to/llama-swap.yaml` (service `deepseek-v4.1-flash-1214:off`) :
+`llama-swap.yaml` (service `deepseek-v4.1-flash-1214:off`) :
 
 ```yaml
 env ALTAS_PRELOAD_MAP=ds41-pop-eu.f32 ALTAS_PREFILL_ADMIT=512 \
     ALTAS_COLD_R0_RATIO=0.65 ALTAS_MIN_FREE_GB=5.5
 --host 127.0.0.1 --port ${PORT}
---two-machines --peer <ip> --transport tcp
+--two-machines --peer <peer-ip> --transport tcp
 --dspark --max-batch 4 --cache-gb 106 --preload-gb 96
 --weights /path/to/models/DeepSeek-V4.1-Flash-1214-split/run
 ```
 
 - `ALTAS_TRACE_DIR` retiré après collecte ; `ALTAS_PRED_PROBE` retiré après le sondage router-lens.
 - Dernier état sain vérifié : `/health` `status=ok`, DSpark actif, `rereads=0`, cache 5627/6053 après une petite requête.
-- URL OpenAI-compatible : `http://<ip>:8080/v1`.
+- URL OpenAI-compatible : `http://<leader-ip>:8080/v1`.
 
 ### 2.3 Contraintes de test
 
@@ -321,7 +321,7 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
 
 #### 3.5.11 Transport direct `--transport tbstream` (`/dev/tbstream{0,1}` sans `tbrelay`) & audit du plafond matériel (100 % lossless)
 - **Accès direct `/dev/tbstream{0,1}` (`altas_fast.c`, `altas_dist.py`, `server.py`, `model.py`, `tests/test_dist.py`)** :
-  - `c_tbstream_exchange` (chunking lockstep `128 KiB/rail` pour ne jamais saturer le ring RX 1 MiB sur les all-reduces de préfill), `_RawCharFD` (lecture/écriture zéro-copie via `np.frombuffer` supportant les `memoryview` read-only Engram), `TBSTREAM_STRIPE_MIN=256`, `busy_poll=1`, `throttling=0`, `root:<user> 0660`, persisté dans `/usr/local/sbin/usb4stream-rails.sh` sur `leader` et `peer` (backup `.bak` conservé, `tbrelay` désactivé).
+  - `c_tbstream_exchange` (chunking lockstep `128 KiB/rail` pour ne jamais saturer le ring RX 1 MiB sur les all-reduces de préfill), `_RawCharFD` (lecture/écriture zéro-copie via `np.frombuffer` supportant les `memoryview` read-only Engram), `TBSTREAM_STRIPE_MIN=256`, `busy_poll=1`, `throttling=0`, `root:<user> 0660`, persisté dans `/usr/local/sbin/usb4stream-rails.sh` sur le leader et le peer (backup `.bak` conservé, `tbrelay` désactivé).
   - Microbench `tests/test_dist.py --transport tbstream` : `10 KB BF16` **`29 µs`**, `20 KB F32` **`30 µs`**, `256 KB` **`179 µs`** (`1,46 GB/s`/dir), `4 MB` **`1,995 ms`** (`2,10 GB/s`/dir = `4,20 GB/s` full-duplex), **`0 %` CPU idle** sur les deux nœuds (`vmstat`).
 - **Résultats unprofiled (100 % bit-exact `191/192` TF Top-1, `64/64` exact prefix)** :
   - Latences `verify` chaudes : **`t_ver[2..6] = 53,2 / 59,6 / 67,8 / 80,8 / 85,8 ms`** ; `t_draft = 4,72–5,20 ms`.
@@ -346,7 +346,7 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
   - Profil `MD_PROF(N=34, 0 miss)` : `gpu_ar2 = 146,4 ms` pour 1 624 experts (`30,5 GB / 208,5 GB/s = 98,3 %` LPDDR5X) → plafond matériel réel sur 32 conversations distinctes = ~120–142 tok/s sans DSpark (~180–220 tok/s avec DSpark chaud à 0 miss).
 
 #### 3.5.13 Prefill Passes 3–4 (100 % lossless) : `k_wmma_mqa_bf16_32h`, FP8 128×128, split MoE mesuré & fix kernarg-slab `altas_kfd.py`
-- **Microbenchmark isolé KFD sur gfx1151 (`leader` & `peer`)** :
+- **Microbenchmark isolé KFD sur gfx1151 (leader & peer)** :
   - **Attention MQA 2-KV (`M=1024, nh=64`)** : nouveau kernel 32 têtes/WG pré-déquantifié BF16 `k_wmma_mqa_bf16_32h` + `k_f32_to_bf16_rn` + `k_deq_fp4_512_bf16` (`wmma_asm.py`, 176 kernels HSACO, 0 scratch) — **`max_abs_diff = 0.000e+00` (`bit_identical=True`)**, **`9,43 → 5,76 ms/L` (`1,64×`)** sur DSA et **`4,57 → 1,60 ms/L` (`2,85×`)** sur L0/L1 SWA (`win=128`).
   - **GEMM FP8 dense (`M=1024`)** : `k_wmma_fp8_gemm` (128×128) atteint **28,4–28,7 TFLOP/s** (`wq_b 4,83 → 3,63 ms`, `wo_b 5,62 → 5,11 ms`) et `k_wmma_fp8_v2_grp4` reste **9–36 %** plus rapide que `v3_grp4` sur `wo_a` (`2,68 ms` à `M=1024, og=8`).
   - **MoE MXFP4 (`64` experts, `cnt=5..128`)** : dispatch optimal mesuré `cnt=5..16 → v3_me`, `cnt=17..64 → v2_me`, `cnt>=65 → v2`.
@@ -355,7 +355,7 @@ Mesures live (6 tours × 256 tokens, `temp=1.0, top_p=1.0`, conversations distin
   - **Prefill single-slot (`C1`)** : `C1×264` **`237–257 tok/s`** (`1 026–1 116 ms`), `C1×596` **`527 tok/s`** (`1 131 ms`), `C1×1177` **`782 tok/s`** (`1 505 ms`), **`C1×2007 = 934,8 tok/s` (`2 147 ms`, +77 % vs 527 tok/s baseline)** (`938,3 tok/s` avec 48 misses sous `DPM=high`).
   - **Prefill multi-slot packé (`C4..C32`)** : **`C4×517 = 899,1–904,6 tok/s`** (`2 286–2 300 ms`, **+158 %** vs ~350), **`C8×268 = 783,1 tok/s`** (`2 738 ms`, **+213 %**), **`C16×102 = 539,1 tok/s`** (`3 027 ms`), **`C32×64 = 547,4–600,2 tok/s`** (`3 412–3 741 ms`, **+528–567 %** vs ~90).
   - **Decode (`B=1..64`)** : `B=64` glouton **`101,1 tok/s`** (`90,5 tok/s` e2e), `B=32` **`68,3 tok/s`**, `B=12` **`44,2 tok/s`**, `B=8` **`30,4 / 32,0 tok/s`** (`T=0.0 / 1.0`), `B=4` **`20,1 / 24,2 tok/s`** (`T=0.0 / 1.0`), `B=1` warm `27,8–44,2 tok/s` (selon prompt & misses) ; vérifié en prod `--cache-gb 106` : `t_ver[2..6] = 55,7 / 61,7 / 68,9 / 78,7 / 86,2 ms` (0 miss), `B=1` Dijkstra `51,52 tok/s` (`T=0.0`) et `43,40 tok/s` (`T=1.0`).
-  - **Batched DSpark `M = 192` (`B = 2..64` glouton `dk = 5` jusqu'à `B = 32` / `dk = 2` à `B = 64`, `B = 2..16` sampling `T > 0`)** : `altas_fast.c` (`slot_w[2048]`, chunking 64 lignes dans `c_medium_moe_pack_wave`, `N <= 320` dans `c_dspark_batch_moe`), `batch.py` (`M = 192`, grilles `gy64`/`gy128`, `md_head_ap` réduit à 16 lignes, alias `md_eha = md_eh1`), `dspark.py` (`MAX_B = 64`, `b_logits` 192 lignes), `model.py` (`s_am_*` 256), `prefill.py` (fix identité `is not old` dans `_base_bufs`). Premier run mesuré à `B = 32 R1` (349 misses froids) : **`140,3 tok/s` e2e (`163,8 tok/s` decode)** avant blocage réseau de `peer`.
+  - **Batched DSpark `M = 192` (`B = 2..64` glouton `dk = 5` jusqu'à `B = 32` / `dk = 2` à `B = 64`, `B = 2..16` sampling `T > 0`)** : `altas_fast.c` (`slot_w[2048]`, chunking 64 lignes dans `c_medium_moe_pack_wave`, `N <= 320` dans `c_dspark_batch_moe`), `batch.py` (`M = 192`, grilles `gy64`/`gy128`, `md_head_ap` réduit à 16 lignes, alias `md_eha = md_eh1`), `dspark.py` (`MAX_B = 64`, `b_logits` 192 lignes), `model.py` (`s_am_*` 256), `prefill.py` (fix identité `is not old` dans `_base_bufs`). Premier run mesuré à `B = 32 R1` (349 misses froids) : **`140,3 tok/s` e2e (`163,8 tok/s` decode)** avant blocage réseau du peer.
 
 ---
 
@@ -738,7 +738,7 @@ Rapport technique **exact de notre modèle** :
 ### 7.5 « HBF Sucks? A Full-Stack Characterization of High-Bandwidth Flash for KV-Centric LLM Serving » — arXiv:2608.11668
 
 - Pour KV serving, HBF augmente la latence end-to-end de 2–5,5× et réduit le bonput SLO max de 1,1–2,7× vs SSD à capacité égale ; les writes HBF sont un piège (usure/thermique).
-- **Pour Altas :** à garder comme garde-fou si on envisage un stockage flash haute bande passante ; notre problème actuel est plutôt l'usure/thermique du QLC de peer.
+- **Pour Altas :** à garder comme garde-fou si on envisage un stockage flash haute bande passante ; notre problème actuel est plutôt l'usure/thermique du QLC du peer.
 
 ### 7.6 Autres systèmes proches
 

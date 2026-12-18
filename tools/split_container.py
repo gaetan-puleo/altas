@@ -12,8 +12,8 @@ Output layout (same directory, symlinkable from a runtime dir):
        "entries":[[L,eid,off,scale_len],...]}
 
 The source model.altas is only READ. Use --ranks 0 or --ranks 1 on each node to produce only
-that node's expert shard (e.g. leader: common + experts_rank0.bin, peer: common +
-experts_rank1.bin). Both nodes can then hold ~362 / ~346 GB instead of 490 GB.
+that node's expert shard (e.g. leader/rank 0: common + experts_rank0.bin, peer/rank 1:
+common + experts_rank1.bin). Both nodes can then hold ~362 / ~346 GB instead of 490 GB.
 """
 import argparse, json, os, shutil, struct, sys, time
 

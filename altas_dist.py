@@ -38,8 +38,8 @@ except Exception:
     _FAST_TBSTREAM = None
 
 DEFAULT_PORT = int(os.environ.get("ALTAS_DIST_PORT", "7741"))
-DEFAULT_PEER = os.environ.get("ALTAS_PEER", "<ip>")
-DEFAULT_PEER2 = os.environ.get("ALTAS_PEER2", "<ip>")
+DEFAULT_PEER = os.environ.get("ALTAS_PEER", "")
+DEFAULT_PEER2 = os.environ.get("ALTAS_PEER2", "")
 
 # ---- bulk-data transport selection -------------------------------------------------------
 # "tcp"  : historical thunderbolt_net path (default, always available)
