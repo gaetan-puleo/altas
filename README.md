@@ -36,6 +36,7 @@ Per-model (isolated under `models/<name>/`):
 
 - [`docs/CODEBASE.md`](docs/CODEBASE.md) — complete code documentation: architecture, runtime, Forge/kernels, serving, formats, tools, tests, environment variables.
 - [`docs/SPEED_GUIDE.md`](docs/SPEED_GUIDE.md) — deep performance engineering guide: prefill, decode, greedy, sampled/non-greedy decoding, DSpark (including sampled DSpark), maps, rank-based lossy expert rerouting, benchmarks and pitfalls.
+- [`docs/RESULTS.md`](docs/RESULTS.md) — collected speed and efficiency results (prefill, decode, multi-slot, DSpark, exact vs lossy, maps/cache).
 - [`docs/moe_expert_prediction_research.md`](docs/moe_expert_prediction_research.md) — research and measurement ledger on MoE expert prediction, prefetching, cache policy, transports, and DSpark experiments.
 
 All documentation is in English. Weights, checkpoints, containers, and map files are **not stored in this repository**; only code/tools that generate, read, or verify them are tracked. See `docs/CODEBASE.md` §16 and `docs/SPEED_GUIDE.md` §9 for formats and workflows.
