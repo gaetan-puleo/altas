@@ -116,6 +116,39 @@ SSD-avoidance placement uses external maps stored beside the weights (not in thi
 
 Ownership map changes require rebuilding/splitting expert stores (`tools/repack_all.py`, `tools/pack_single.py`, `tools/split_container.py`) with matching options. The preload/hydration map can be changed independently of ownership. See `docs/SPEED_GUIDE.md` §9 for full map semantics, ranking formulas, and workflows.
 
+## Weight repack (`repack_v2`)
+
+Weight repacking prepares lossless, I/O-optimized artifacts from the original safetensors checkpoint. Runs are **read-only** on the source checkpoint and write to a separate output directory (default `<weights>-repacked`):
+
+```sh
+python tools/repack_all.py \
+  --weights /path/to/original-checkpoint \
+  --out /path/to/repacked-output \
+  --ranks 0,1 \
+  --owners-map ds41-pop.f32
+```
+
+What it produces under `repack_v2/`:
+
+- **Lossless Engram scale caches** (`engram_scales_l{L}.npz`): raw Engram E8M0 scales are 8 bytes/row and ~3 GB/layer; the 1-bit packed representation uses a 4-symbol table (top-2 common + 2 exception codes), sparse exception rows, and raw fallback for values outside the table. This reduces the two Engram layers to ~1 GB RAM vs ~1.54 GB for legacy 2-bit packing; legacy 2-bit caches remain readable. `EngramScaleTable` pins these arrays with `mlock` by default and looks them up without NVMe page faults.
+- **Per-rank expert stores** (`rank{R}_experts.bin` + `rank{R}_experts.bin.idx.json`): records ordered by descending normalized popularity inside each rank, so boot preload reads the hottest prefix sequentially. Each 4 KiB-aligned record contains contiguous weights `[w1.weight | w3.weight | w2.weight]` (`17,694,720 B`) followed by an adaptively compressed E8M0 scale blob (`w1.scale`, `w3.scale`, `w2.scale`; ~145 KB instead of 1,105,920 B raw) and zero padding. The JSON index stores `version: 2`, `layout: "weights_first_compressed_scales"`, `weights_bytes`, `slot_bytes = 18,800,640`, `record_align: 4096`, `owners_map`, and `[L, eid, offset, scale_blob_len]` entries.
+- **Manifest** (`repack_v2/repack_manifest.json`) recording source, output, ranks, ownership parameters, Engram layers, and slim status.
+
+The lossless scale codec (`models/deepseek_v41/repack_codec.py`) tests raw (`bits=0`) and adaptive packed modes (`bits=1/2/4`: top-2/top-4/top-16 table + escape positions/values) per tensor and keeps the smallest blob; decoding writes directly into the target slot's NumPy scale views.
+
+At runtime, `ALTAS_REPACK=1` (default) opens the v2 store from the packed/split container or from `<weights>/repack_v2` (or `ALTAS_REPACK_DIR`, relative to weights or absolute). `_fill_expert_slot` reads weights directly into the GPU slot and the compressed scale blob into a reusable per-thread buffer with O_DIRECT `preadv`, then decodes scales into the slot views. If no v2 store exists, the loader falls back to reading safetensors; obsolete v1 `repack/` stores are ignored and can be removed with `--cleanup-v1`.
+
+Repack details and options:
+
+- `tools/repack_all.py` runs Engram repack → expert repack per rank (`--atomic`) → built-in bit-exact verification; options include `--ranks`, `--owners-map`, `--hot-frac`, `--hot-r0-ratio`, `--cold-r0-ratio`, `--skip-engram`, `--skip-experts`, `--skip-verify`, `--with-slim`, `--cleanup-v1`, `--limit`.
+- `tools/repack_engram_scales.py --weights <dir> [--layers L1,L2] [--out-dir DIR]` builds Engram scale caches independently.
+- `tools/repack_experts.py --weights <dir> --rank 0|1 [--owners-map MAP] [--out-dir DIR] [--atomic] [--limit N]` builds one rank's expert store.
+- `tools/slim_weights.py --weights <dir> [--out-dir DIR] [--prefix slim] [--verify]` optionally removes main routed-expert tensors from the checkpoint into compact `slim-*.safetensors` + `slim.index.json`; it does not switch the active index automatically.
+- **Ownership must match the runtime**: changing `--owners-map`/`--hot-frac`/`--hot-r0-ratio`/`--cold-r0-ratio` requires rebuilding the per-rank expert stores; runtime ownership comes from `ALTAS_OWNERS_MAP` and ratios (`docs/SPEED_GUIDE.md` §9). `ALTAS_PRELOAD_MAP`/`ALTAS_POP` is a separate hydration/ranking map and can change without rebuilding stores.
+- `tools/verify_packed.py` verifies single-file containers against original safetensors; `repack_all.py` verifies its own output by default.
+
+See `docs/CODEBASE.md` §16–§17 for full formats and workflows.
+
 ## Exactness and lossy options
 
 The default path is lossless: exact K-token verification, lossless Engram and expert-scale compression, exact 6-bit Cauchy-Schwarz greedy head, and exact sampled rejection sampling at `ALTAS_FAST_SPEC_BOOST=1.0`.
