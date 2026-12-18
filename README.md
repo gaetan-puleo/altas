@@ -18,6 +18,12 @@ Per-model (isolated under `models/<name>/`):
 - `models/deepseek_v41/model.py` — DeepSeek-V4.1 weights & execution in Python
 - `models/deepseek_v41/test.py` — DeepSeek-V4.1 isolated GPU tests
 
+## Documentation
+
+- [`docs/CODEBASE.md`](docs/CODEBASE.md) — complete code documentation (architecture, runtime, kernels, serving, formats, tools, tests, environment variables)
+- [`docs/SPEED_GUIDE.md`](docs/SPEED_GUIDE.md) — practical speed guide (prefill, decode, greedy, sampled decoding, DSpark strategies)
+- [`docs/moe_expert_prediction_research.md`](docs/moe_expert_prediction_research.md) — research ledger on MoE expert prediction, prefetch and cache policy
+
 ## Usage
 
     ./altas build                 # build core + all models
